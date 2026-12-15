@@ -1,0 +1,71 @@
+#!/bin/bash
+# zig-dock enable|disable|status
+#   enable   installs ~/Library/LaunchAgents/local.zigdock.agent.plist for
+#            ../build/ZigDock.app (relative to this script), clears a disabled
+#            override, starts the agent and verifies it keeps running. It then
+#            starts at every login. A failed start restores the previous agent state.
+#   disable  records a persistent disabled override, stops the agent and removes
+#            its plist, so it neither runs now nor at login. The Apple Dock is untouched.
+#   status   reports the bundle, login agent, override, service, Cmd-Tab switcher
+#            readiness and log location.
+set -u -o pipefail
+
+zd_src=$0
+while [ -L "$zd_src" ]; do
+	zd_dir=$(cd -P -- "$(dirname -- "$zd_src")" && pwd -P) || exit 1
+	zd_src=$(readlink -- "$zd_src") || exit 1
+	case $zd_src in /*) ;; *) zd_src=$zd_dir/$zd_src ;; esac
+done
+zd_dir=$(cd -P -- "$(dirname -- "$zd_src")" && pwd -P) || exit 1
+. "$zd_dir/dock-lib.sh" || exit 1
+zd_init zig-dock "$zd_dir"
+
+usage() {
+	echo "usage: zig-dock enable|disable|status" >&2
+	exit 2
+}
+
+status() {
+	local built=built agent pids
+	[ -f "$ZD_EXE" ] && [ -x "$ZD_EXE" ] || built="not built"
+	case $(zd_plist_owner) in
+	absent) agent="$ZD_PLIST (absent)" ;;
+	foreign) agent="$ZD_PLIST (not a ZigDock agent; left alone)" ;;
+	ours)
+		if [ "$(zd_plist_program)" = "$ZD_EXE" ]; then
+			agent="$ZD_PLIST (installed)"
+		else
+			agent="$ZD_PLIST (installed for another bundle: $(zd_plist_program))"
+		fi
+		;;
+	esac
+	pids=$(zd_pids_named zig-dock)
+	echo "Zig Dock ($ZD_LABEL): $(zd_zig_state)"
+	echo "  bundle:           $ZD_BUNDLE ($built)"
+	echo "  login agent:      $agent"
+	echo "  launchd override: $(zd_override "$ZD_LABEL")"
+	echo "  launchd service:  $(zd_svc_desc "$ZD_LABEL")"
+	echo "  zig-dock processes: ${pids:-none}"
+	echo "  Cmd-Tab switcher: $(zd_switcher_desc "$(zd_svc_pid "$ZD_LABEL")")"
+	echo "  log:              $ZD_LOG"
+}
+
+[ $# -eq 1 ] || usage
+case $1 in
+enable)
+	zd_require_gui
+	zd_lock
+	zd_zig_enable
+	;;
+disable)
+	zd_require_gui
+	zd_lock
+	zd_zig_disable
+	rc=$?
+	zd_running "$ZD_APPLE_LABEL" ||
+		zd_say "warning: the Apple Dock is not running either, so neither a dock nor a Cmd-Tab switcher is running; scripts/apple-dock enable brings it back"
+	exit "$rc"
+	;;
+status) status ;;
+*) usage ;;
+esac

@@ -1,0 +1,66 @@
+#!/bin/bash
+# apple-dock enable|disable|status
+#   disable  persistently disables com.apple.Dock.agent in this user's GUI launchd
+#            domain, boots it out and verifies it stays stopped; on refusal or an
+#            automatic restart it rolls the override back and restarts the Dock.
+#   enable   clears that override, loads and starts the Apple Dock, verifies it runs.
+#   status   reports the launchd override, the service, Dock processes and whether
+#            use-dock zig-hidden preferences are in effect.
+set -u -o pipefail
+
+zd_src=$0
+while [ -L "$zd_src" ]; do
+	zd_dir=$(cd -P -- "$(dirname -- "$zd_src")" && pwd -P) || exit 1
+	zd_src=$(readlink -- "$zd_src") || exit 1
+	case $zd_src in /*) ;; *) zd_src=$zd_dir/$zd_src ;; esac
+done
+zd_dir=$(cd -P -- "$(dirname -- "$zd_src")" && pwd -P) || exit 1
+. "$zd_dir/dock-lib.sh" || exit 1
+zd_init apple-dock "$zd_dir"
+
+usage() {
+	echo "usage: apple-dock enable|disable|status" >&2
+	exit 2
+}
+
+status() {
+	local key pids
+	pids=$(zd_pids_named Dock)
+	echo "Apple Dock ($ZD_APPLE_LABEL): $(zd_apple_state)"
+	echo "  launchd override: $(zd_override "$ZD_APPLE_LABEL")"
+	echo "  launchd service:  $(zd_svc_desc "$ZD_APPLE_LABEL")"
+	echo "  Dock processes:   ${pids:-none}"
+	if zd_hidden_active; then
+		echo "  zig-hidden prefs: active; originals saved in $ZD_SNAPSHOT (restore with scripts/use-dock apple)"
+	else
+		echo "  zig-hidden prefs: inactive"
+	fi
+	for key in $ZD_PREF_KEYS; do
+		if zd_pref_read "$key" 2>/dev/null; then
+			echo "  $ZD_PREFS $key: $ZD_PT${ZD_PV:+ $ZD_PV}"
+		else
+			echo "  $ZD_PREFS $key: unreadable"
+		fi
+	done
+}
+
+[ $# -eq 1 ] || usage
+case $1 in
+enable)
+	zd_require_gui
+	zd_lock
+	zd_apple_enable
+	;;
+disable)
+	zd_require_gui
+	zd_lock
+	if ! zd_running "$ZD_LABEL"; then
+		zd_say "warning: Zig Dock is not running, so no dock or Cmd-Tab switcher will be on screen (scripts/zig-dock enable starts it)"
+	elif ! zd_switcher_reported || [ "$ZD_SW" != ready ]; then
+		zd_say "warning: Zig Dock's Cmd-Tab switcher is $(zd_switcher_desc "$(zd_svc_pid "$ZD_LABEL")"), so Cmd-Tab will do nothing while the Apple Dock is off"
+	fi
+	zd_apple_disable
+	;;
+status) status ;;
+*) usage ;;
+esac

@@ -1,0 +1,27 @@
+#!/bin/bash
+# Fake pgrep for scripts/test/selftest: `pgrep -U uid -x NAME` reports the fake
+# launchd pid of the service that owns NAME, plus pids listed in $FAKE_LAUNCHD_DIR/stray/NAME.
+set -u
+S=${FAKE_LAUNCHD_DIR:?FAKE_LAUNCHD_DIR is not set}
+name=
+while [ $# -gt 0 ]; do
+	case $1 in
+	-U) shift ;;
+	-x) ;;
+	*) name=$1 ;;
+	esac
+	shift
+done
+case $name in
+Dock) label=com.apple.Dock.agent ;;
+zig-dock) label=local.zigdock.agent ;;
+*) exit 1 ;;
+esac
+found=1
+for f in "$S/pid/$label" "$S/stray/$name"; do
+	if [ -s "$f" ]; then
+		cat "$f"
+		found=0
+	fi
+done
+exit "$found"

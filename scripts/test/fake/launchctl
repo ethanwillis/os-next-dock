@@ -1,0 +1,130 @@
+#!/bin/bash
+# Fake launchctl for scripts/test/selftest. All state lives under $FAKE_LAUNCHD_DIR:
+#   loaded/<label>    plist path of a loaded service
+#   pid/<label>       pid of a running service
+#   override/<label>  enabled|disabled
+# Failure injection (space-separated labels):
+#   FAKE_REFUSE_DISABLE  launchctl disable fails
+#   FAKE_REFUSE_BOOTOUT  bootout fails the way SIP-protected services do
+#   FAKE_RESPAWN         bootout claims success but the job keeps running
+#   FAKE_CRASH           the program exits immediately whenever it is started
+# Zig Dock's Cmd-Tab marker, written under $HOME whenever local.zigdock.agent starts:
+#   FAKE_SWITCHER  ready (default) | unavailable | none (a build without the switcher) |
+#                  late (ready, 0.4 s after the start) | lost (ready, then unavailable
+#                  once com.apple.Dock.agent is booted out)
+set -u
+S=${FAKE_LAUNCHD_DIR:?FAKE_LAUNCHD_DIR is not set}
+mkdir -p "$S/loaded" "$S/pid" "$S/override"
+printf 'launchctl %s\n' "$*" >>"$S/calls.log"
+
+listed() { case " $2 " in *" $1 "*) return 0 ;; esac; return 1; }
+label_of() { printf '%s' "${1#gui/*/}"; }
+marker() {
+	local f="$HOME/Library/Application Support/ZigDock/switcher.status"
+	mkdir -p "${f%/*}" && printf '%s %s\n' "$1" "$2" >"$f"
+}
+start() {
+	local n
+	if listed "$1" "${FAKE_CRASH:-}"; then
+		rm -f "$S/pid/$1"
+		return
+	fi
+	[ ! -f "$S/pid/$1" ] || return 0
+	n=$(cat "$S/next_pid" 2>/dev/null || echo 1000)
+	echo $((n + 1)) >"$S/next_pid"
+	echo "$n" >"$S/pid/$1"
+	[ "$1" = local.zigdock.agent ] || return 0
+	case ${FAKE_SWITCHER:-ready} in
+	none) ;;
+	late) (sleep 0.4 && marker "$n" ready) </dev/null >/dev/null 2>&1 & ;;
+	lost) marker "$n" ready ;;
+	*) marker "$n" "${FAKE_SWITCHER:-ready}" ;;
+	esac
+}
+
+cmd=${1:-}
+shift
+case $cmd in
+print)
+	case $1 in gui/*/*) ;; *) printf '%s = {\n}\n' "$1"; exit 0 ;; esac
+	l=$(label_of "$1")
+	if [ ! -f "$S/loaded/$l" ]; then
+		echo "Could not find service \"$l\" in domain for user gui: 501" >&2
+		exit 113
+	fi
+	printf '%s = {\n\tpath = %s\n' "$1" "$(cat "$S/loaded/$l")"
+	if [ "$l" = local.zigdock.agent ]; then
+		printf '\tprogram = %s\n' "$(plutil -extract ProgramArguments.0 raw -o - "$(cat "$S/loaded/$l")" 2>/dev/null)"
+	fi
+	if [ -f "$S/pid/$l" ]; then
+		printf '\tstate = running\n\tpid = %s\n' "$(cat "$S/pid/$l")"
+	else
+		printf '\tstate = not running\n'
+	fi
+	printf '\tendpoints = {\n\t\tpid = 7\n\t}\n}\n'
+	;;
+print-disabled)
+	printf 'disabled services = {\n'
+	for f in "$S"/override/*; do
+		[ -f "$f" ] && printf '\t\t"%s" => %s\n' "${f##*/}" "$(cat "$f")"
+	done
+	printf '}\n'
+	;;
+enable | disable)
+	l=$(label_of "$1")
+	if [ "$cmd" = disable ] && listed "$l" "${FAKE_REFUSE_DISABLE:-}"; then
+		echo "Could not disable service: 1: Operation not permitted" >&2
+		exit 1
+	fi
+	echo "${cmd}d" >"$S/override/$l"
+	;;
+bootstrap)
+	p=$2
+	l=$(plutil -extract Label raw -o - "$p" 2>/dev/null) || {
+		echo "Bootstrap failed: 5: Input/output error" >&2
+		exit 5
+	}
+	if [ -f "$S/loaded/$l" ] || [ "$(cat "$S/override/$l" 2>/dev/null)" = disabled ]; then
+		echo "Bootstrap failed: 5: Input/output error" >&2
+		exit 5
+	fi
+	printf '%s' "$p" >"$S/loaded/$l"
+	[ "$(plutil -extract RunAtLoad raw -o - "$p" 2>/dev/null)" != true ] || start "$l"
+	;;
+bootout)
+	l=$(label_of "$1")
+	if [ ! -f "$S/loaded/$l" ]; then
+		echo "Boot-out failed: 113: Could not find specified service" >&2
+		exit 113
+	fi
+	if listed "$l" "${FAKE_REFUSE_BOOTOUT:-}"; then
+		echo "Boot-out failed: 150: Operation not permitted while System Integrity Protection is engaged" >&2
+		exit 150
+	fi
+	if listed "$l" "${FAKE_RESPAWN:-}"; then
+		rm -f "$S/pid/$l"
+		start "$l"
+		exit 0
+	fi
+	rm -f "$S/loaded/$l" "$S/pid/$l"
+	if [ "$l" = com.apple.Dock.agent ] && [ "${FAKE_SWITCHER:-}" = lost ] && [ -s "$S/pid/local.zigdock.agent" ]; then
+		marker "$(cat "$S/pid/local.zigdock.agent")" unavailable
+	fi
+	;;
+kickstart)
+	if [ "$1" = -k ]; then
+		shift
+		rm -f "$S/pid/$(label_of "$1")"
+	fi
+	l=$(label_of "$1")
+	if [ ! -f "$S/loaded/$l" ]; then
+		echo "Could not find service \"$l\"" >&2
+		exit 113
+	fi
+	start "$l"
+	;;
+*)
+	echo "fake launchctl: unsupported: $cmd $*" >&2
+	exit 64
+	;;
+esac

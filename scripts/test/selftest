@@ -1,0 +1,277 @@
+#!/bin/bash
+# Isolated verification for scripts/apple-dock, scripts/zig-dock and scripts/use-dock.
+# It never touches the real launchd session, ~/Library/LaunchAgents or the Apple
+# Dock's preferences: the scripts are copied into a temporary project whose path
+# holds spaces and XML metacharacters, HOME points into that directory (so Zig
+# Dock's Cmd-Tab marker does too), launchctl, pgrep and killall are the fakes in
+# scripts/test/fake, and the Apple Dock preferences are a throwaway plist read and
+# written with the real `defaults`.
+# Usage: scripts/test/selftest     (KEEP=1 keeps the temporary directory)
+set -u
+here=$(cd -P -- "$(dirname -- "$0")" && pwd -P) || exit 1
+scripts=$(cd -P -- "$here/.." && pwd -P) || exit 1
+for tool in launchctl pgrep ps killall; do
+	[ -x "$here/fake/$tool" ] || { echo "missing isolated $tool; aborting" >&2; exit 1; }
+done
+T=$(mktemp -d "${TMPDIR:-/tmp}/zigdock-selftest.XXXXXX") || exit 1
+T=$(cd -P -- "$T" && pwd -P) || exit 1
+if [ "${KEEP:-}" = 1 ]; then
+	echo "keeping $T"
+else
+	trap 'rm -rf -- "$T"' EXIT
+fi
+
+proj="$T/proj with space & <amp> \"q\" 'a'"
+mkdir -p "$proj/build/ZigDock.app/Contents/MacOS" || exit 1
+cp -R "$scripts" "$proj/scripts" || exit 1
+exe="$proj/build/ZigDock.app/Contents/MacOS/zig-dock"
+printf '#!/bin/sh\nexit 0\n' >"$exe" && chmod +x "$exe" || exit 1
+
+export HOME="$T/home"
+export FAKE_LAUNCHD_DIR="$T/launchd"
+export ZIGDOCK_TOOL_PATH="$here/fake"
+export ZIGDOCK_LAUNCH_AGENTS_DIR="$T/Launch Agents"
+export ZIGDOCK_STATE_DIR="$T/state dir"
+export ZIGDOCK_LOG_DIR="$T/logs"
+export ZIGDOCK_APPLE_PREFS_DOMAIN="$T/prefs/com.apple.dock"
+export ZIGDOCK_WAIT_SECONDS=1
+export ZIGDOCK_SETTLE_SECONDS=0
+unset FAKE_REFUSE_DISABLE FAKE_REFUSE_BOOTOUT FAKE_RESPAWN FAKE_CRASH FAKE_SWITCHER
+L=$FAKE_LAUNCHD_DIR
+P=$ZIGDOCK_APPLE_PREFS_DOMAIN
+AGENT="$ZIGDOCK_LAUNCH_AGENTS_DIR/local.zigdock.agent.plist"
+SNAP="$ZIGDOCK_STATE_DIR/apple-dock-hidden-prefs"
+APPLE=com.apple.Dock.agent
+ZIG=local.zigdock.agent
+MARKER="$HOME/Library/Application Support/ZigDock/switcher.status"
+mkdir -p "$HOME" "$L/loaded" "$L/pid" "$L/override" "$T/prefs" || exit 1
+
+# The real Apple Dock: loaded from its system plist, running, no override.
+printf '%s' /System/Library/LaunchAgents/com.apple.Dock.plist >"$L/loaded/$APPLE"
+echo 500 >"$L/pid/$APPLE"
+defaults write "$P" autohide -bool false || exit 1
+defaults write "$P" orientation -string left || exit 1
+
+fails=0
+total=0
+check() {
+	local desc=$1
+	shift
+	total=$((total + 1))
+	if "$@"; then
+		printf 'ok   %s\n' "$desc"
+	else
+		printf 'FAIL %s\n' "$desc"
+		sed 's/^/     | /' "$T/out"
+		fails=$((fails + 1))
+	fi
+}
+# step DESC WANT_EXIT SCRIPT ARGS...
+step() {
+	local desc=$1 want=$2 script=$3 got
+	shift 3
+	"$proj/scripts/$script" "$@" >"$T/out" 2>&1
+	got=$?
+	check "$desc: $script $* exits $want" [ "$got" -eq "$want" ]
+}
+loaded() { [ -f "$L/loaded/$1" ]; }
+unloaded() { [ ! -f "$L/loaded/$1" ]; }
+running() { [ -s "$L/pid/$1" ]; }
+stopped() { [ ! -s "$L/pid/$1" ]; }
+override() { [ "$(cat "$L/override/$1" 2>/dev/null || echo absent)" = "$2" ]; }
+restarts() { [ "$(cat "$L/dock-restarts" 2>/dev/null || echo 0)" = "$1" ]; }
+pref() {
+	local t
+	t=$(defaults read-type "$P" "$1" 2>/dev/null) || t="Type is absent"
+	[ "$t" = "Type is $2" ] || return 1
+	[ $# -lt 3 ] || [ "$(defaults read "$P" "$1")" = "$3" ]
+}
+# faulty VAR VALUE DESC WANT_EXIT SCRIPT ARGS...: one step with a fake failure injected.
+faulty() {
+	local var=$1
+	export "$1=$2"
+	shift 2
+	step "$@"
+	unset "$var"
+}
+snap() {
+	[ "$(cat "$SNAP/$1.type")" = "$2" ] && [ "$(cat "$SNAP/$1.value")" = "${3:-}" ]
+}
+zig_on() { [ -f "$AGENT" ] && loaded "$ZIG" && running "$ZIG" && ! override "$ZIG" disabled; }
+zig_off() { [ ! -e "$AGENT" ] && unloaded "$ZIG" && override "$ZIG" disabled; }
+apple_on() { loaded "$APPLE" && running "$APPLE" && ! override "$APPLE" disabled; }
+apple_off() { unloaded "$APPLE" && stopped "$APPLE" && override "$APPLE" disabled; }
+agent_program_is_exe() { [ "$(plutil -extract ProgramArguments.0 raw -o - "$AGENT")" = "$exe" ]; }
+no_tmp_left() { [ -z "$(find "$ZIGDOCK_LAUNCH_AGENTS_DIR" -name '.*tmp*' 2>/dev/null)" ]; }
+# in_order A B: the first launchctl call matching A precedes the first matching B.
+in_order() {
+	awk -v a="$1" -v b="$2" '$0 ~ a && !ia { ia = NR } $0 ~ b && !ib { ib = NR }
+		END { exit !(ia && ib && ia < ib) }' "$L/calls.log"
+}
+
+echo "== zig-dock"
+step "fresh status" 0 zig-dock status
+step "enable" 0 zig-dock enable
+check "agent plist is valid" plutil -lint -s "$AGENT"
+check "agent runs the bundle path with spaces and XML metacharacters" agent_program_is_exe
+check "agent is loaded and running" zig_on
+check "no temporary plist left" no_tmp_left
+step "enable again" 0 zig-dock enable
+step "status" 0 zig-dock status
+step "disable" 0 zig-dock disable
+check "agent stopped, removed and overridden" zig_off
+step "disable again" 0 zig-dock disable
+step "re-enable after disable" 0 zig-dock enable
+check "override flipped back to enabled" override "$ZIG" enabled
+check "agent running again" zig_on
+
+echo "== apple-dock"
+faulty FAKE_REFUSE_DISABLE "$APPLE" "disable refused" 1 apple-dock disable
+check "Apple Dock untouched" apple_on
+faulty FAKE_REFUSE_BOOTOUT "$APPLE" "bootout refused" 1 apple-dock disable
+check "override rolled back, Dock running" apple_on
+faulty FAKE_RESPAWN "$APPLE" "automatic restart" 1 apple-dock disable
+check "rolled back after restart" apple_on
+step "disable" 0 apple-dock disable
+check "Apple Dock disabled and booted out" apple_off
+step "disable again" 0 apple-dock disable
+step "status" 0 apple-dock status
+step "enable" 0 apple-dock enable
+check "Apple Dock loaded, running, override enabled" apple_on
+step "enable again" 0 apple-dock enable
+
+echo "== use-dock"
+step "reset Zig" 0 zig-dock disable
+faulty FAKE_REFUSE_BOOTOUT "$APPLE" "strict zig refused" 1 use-dock zig
+check "Zig Dock back to disabled" zig_off
+check "Apple Dock still running" apple_on
+check "nothing hidden" pref autohide boolean 0
+step "zig-hidden" 0 use-dock zig-hidden
+check "Zig Dock running" zig_on
+check "Apple Dock running" apple_on
+check "autohide on" pref autohide boolean 1
+check "reveal delay 2" pref autohide-delay float 2
+check "unrelated pref untouched" pref orientation string left
+check "originals saved" snap autohide boolean 0
+check "absence saved" snap autohide-delay absent
+check "one Dock restart" restarts 1
+step "zig-hidden again" 0 use-dock zig-hidden
+check "repeat restarts nothing" restarts 1
+check "originals kept across repeats" snap autohide boolean 0
+step "zig-hidden 3.5" 0 use-dock zig-hidden 3.5
+check "reveal delay 3.5" pref autohide-delay float 3.5
+check "originals still kept" snap autohide-delay absent
+check "second Dock restart" restarts 2
+step "apple" 0 use-dock apple
+check "autohide restored with type" pref autohide boolean 0
+check "reveal delay removed again" pref autohide-delay absent
+check "unrelated pref untouched" pref orientation string left
+check "snapshot gone" [ ! -e "$SNAP" ]
+check "Zig Dock disabled" zig_off
+check "Apple Dock running" apple_on
+step "zig-hidden before strict" 0 use-dock zig-hidden
+step "strict zig" 0 use-dock zig
+check "Zig Dock running" zig_on
+check "Apple Dock disabled" apple_off
+check "hidden prefs restored" pref autohide boolean 0
+check "reveal delay absent" pref autohide-delay absent
+check "snapshot gone" [ ! -e "$SNAP" ]
+step "strict zig again" 0 use-dock zig
+check "still Zig only" zig_on
+check "still Apple off" apple_off
+step "apple" 0 use-dock apple
+check "Apple Dock back" apple_on
+check "Zig Dock disabled" zig_off
+step "bad delay" 1 use-dock zig-hidden 1.2.3
+step "no mode" 2 use-dock
+step "unknown mode" 2 use-dock finder
+
+echo "== Cmd-Tab switcher readiness"
+faulty FAKE_SWITCHER unavailable "strict zig with unavailable shortcuts" 1 use-dock zig
+check "Zig Dock rolled back" zig_off
+check "Apple Dock untouched" apple_on
+faulty FAKE_SWITCHER none "old build with a marker from an earlier pid" 1 use-dock zig
+check "Zig Dock rolled back" zig_off
+check "Apple Dock untouched" apple_on
+rm -f "$MARKER"
+faulty FAKE_SWITCHER none "old build without a marker" 1 use-dock zig
+check "Apple Dock untouched" apple_on
+faulty FAKE_SWITCHER late "marker written during launch" 0 use-dock zig
+check "Zig Dock running" zig_on
+check "Apple Dock disabled" apple_off
+step "back to Apple" 0 use-dock apple
+: >"$L/calls.log"
+faulty FAKE_SWITCHER lost "switcher lost after the Apple Dock stopped" 1 use-dock zig
+check "Apple Dock restored" apple_on
+check "Zig Dock rolled back" zig_off
+check "Apple Dock restarted before Zig Dock stopped" in_order "bootstrap .*com[.]apple[.]Dock[.]plist" "bootout .*local[.]zigdock[.]agent"
+faulty FAKE_SWITCHER unavailable "zig-hidden with unavailable shortcuts" 0 use-dock zig-hidden
+step "strict zig with a running, unready Zig Dock" 1 use-dock zig
+check "Zig Dock kept" zig_on
+check "Apple Dock kept" apple_on
+check "still autohidden" pref autohide boolean 1
+echo "1 ready" >"$MARKER"
+step "marker for another pid" 1 use-dock zig
+check "Apple Dock kept" apple_on
+printf '%s ready\nx\n' "$(cat "$L/pid/$ZIG")" >"$MARKER"
+step "malformed marker" 1 use-dock zig
+check "Apple Dock kept" apple_on
+printf '%s ready\n' "$(cat "$L/pid/$ZIG")" >"$MARKER"
+touch -t 200001010000 "$MARKER"
+step "ready marker predates current process with same PID" 1 use-dock zig
+check "old ready marker did not disable Apple" apple_on
+printf '%s ready\n' "$(cat "$L/pid/$ZIG")" >"$MARKER"
+step "back to Apple" 0 use-dock apple
+step "Apple Dock off first" 0 apple-dock disable
+faulty FAKE_SWITCHER unavailable "strict zig with the Apple Dock already off" 1 use-dock zig
+check "Zig Dock left up as the only launcher" zig_on
+check "Apple Dock left off" apple_off
+step "Zig Dock off too" 0 zig-dock disable
+faulty FAKE_CRASH "$ZIG" "strict zig with no dock and a crashing Zig Dock" 1 use-dock zig
+check "Apple Dock brought back" apple_on
+check "Zig Dock rolled back" zig_off
+
+echo "== failures and guards"
+faulty FAKE_CRASH "$ZIG" "crashing Zig Dock" 1 zig-dock enable
+check "crash rolled back to disabled" zig_off
+faulty FAKE_CRASH "$ZIG" "strict zig with crashing Zig Dock" 1 use-dock zig
+check "Apple Dock untouched" apple_on
+defaults write "$P" autohide -dict unexpected value
+step "zig-hidden with unsupported pref type" 1 use-dock zig-hidden
+check "no snapshot taken" [ ! -e "$SNAP" ]
+check "Zig Dock rolled back" zig_off
+check "dict pref untouched" pref autohide dictionary
+defaults write "$P" autohide -bool false
+printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' '<plist version="1.0"><dict>' \
+	'<key>Label</key><string>local.zigdock.agent</string>' \
+	'<key>ProgramArguments</key><array><string>/usr/bin/true</string></array>' \
+	'</dict></plist>' >"$T/foreign.plist"
+mkdir -p "$ZIGDOCK_LAUNCH_AGENTS_DIR" && cp "$T/foreign.plist" "$AGENT"
+step "foreign plist enable" 1 zig-dock enable
+check "foreign plist untouched" cmp -s "$T/foreign.plist" "$AGENT"
+step "foreign plist disable" 1 zig-dock disable
+check "foreign plist still untouched" cmp -s "$T/foreign.plist" "$AGENT"
+rm -f "$AGENT"
+printf '%s' "$T/foreign.plist" >"$L/loaded/$ZIG"
+echo 1002 >"$L/pid/$ZIG"
+step "foreign loaded job without our plist" 1 zig-dock disable
+check "foreign job not booted out" running "$ZIG"
+rm -f -- "$L/loaded/$ZIG" "$L/pid/$ZIG"
+mv "$exe" "$T/exe.away"
+step "unbuilt bundle" 1 zig-dock enable
+mv "$T/exe.away" "$exe"
+mkdir -p "$T/bin" && ln -s "$proj/scripts/zig-dock" "$T/bin/zd"
+"$T/bin/zd" status >"$T/out" 2>&1
+check "symlinked script resolves its executable" [ "$?" -eq 0 ]
+mkdir -p "$ZIGDOCK_STATE_DIR/lock" && echo $$ >"$ZIGDOCK_STATE_DIR/lock/pid"
+step "held lock" 1 zig-dock enable
+sleep 0 &
+dead=$!
+wait "$dead"
+echo "$dead" >"$ZIGDOCK_STATE_DIR/lock/pid"
+step "stale lock reclaimed" 0 zig-dock enable
+check "lock released" [ ! -e "$ZIGDOCK_STATE_DIR/lock" ]
+step "cleanup" 0 zig-dock disable
+
+echo "$((total - fails))/$total checks passed"
+[ "$fails" -eq 0 ]

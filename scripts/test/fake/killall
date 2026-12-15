@@ -1,0 +1,23 @@
+#!/bin/bash
+# Fake killall for scripts/test/selftest: `killall -u USER Dock` counts the call in
+# $FAKE_LAUNCHD_DIR/dock-restarts and respawns the fake Dock with a new pid.
+set -u
+S=${FAKE_LAUNCHD_DIR:?FAKE_LAUNCHD_DIR is not set}
+printf 'killall %s\n' "$*" >>"$S/calls.log"
+name=
+while [ $# -gt 0 ]; do
+	case $1 in
+	-u) shift ;;
+	*) name=$1 ;;
+	esac
+	shift
+done
+if [ "$name" != Dock ] || [ ! -f "$S/pid/com.apple.Dock.agent" ]; then
+	echo "No matching processes belonging to you were found" >&2
+	exit 1
+fi
+n=$(cat "$S/dock-restarts" 2>/dev/null || echo 0)
+echo $((n + 1)) >"$S/dock-restarts"
+p=$(cat "$S/next_pid" 2>/dev/null || echo 1000)
+echo $((p + 1)) >"$S/next_pid"
+echo "$p" >"$S/pid/com.apple.Dock.agent"

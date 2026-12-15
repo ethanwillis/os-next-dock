@@ -1,0 +1,67 @@
+# Apple's SDK/Clang compile the AppKit boundary; Zig owns the executable.
+ZIG ?= $(shell command -v zig || for z in /opt/homebrew/opt/zig@0.16/bin/zig /usr/local/opt/zig@0.16/bin/zig /opt/homebrew/opt/zig/bin/zig /usr/local/opt/zig/bin/zig; do if test -x "$$z"; then echo "$$z"; break; fi; done)
+SDK := $(shell xcrun --sdk macosx --show-sdk-path)
+CACHE := --cache-dir build/zig-cache --global-cache-dir build/zig-global-cache
+APP := build/ZigDock.app
+APP_LICENSE := $(APP)/Contents/Resources/LICENSE
+BIN := $(APP)/Contents/MacOS/zig-dock
+DESKTOP := build/ax_windows.o build/desktops.o build/desktop_controls.o build/video_client.o
+NATIVE := build/workspace.o build/bar.o build/bar_visibility.o build/position_menu.o build/keys.o build/switcher_panel.o $(DESKTOP)
+LINK := -lc -lobjc --sysroot "$(SDK)" -F"$(SDK)/System/Library/Frameworks" -L/usr/lib -framework AppKit -framework Foundation -framework CoreGraphics -framework ApplicationServices -framework Carbon -O ReleaseSmall -fstrip
+
+.DELETE_ON_ERROR:
+.PHONY: all run test clean check-zig
+all: $(BIN)
+
+check-zig:
+	@test -n "$(ZIG)" || { echo 'Zig 0.16.x required (or set ZIG=/path/to/zig)' >&2; exit 1; }
+	@case "$$('$(ZIG)' version)" in 0.16.*) ;; *) echo 'Zig 0.16.x required (or set ZIG=/path/to/zig)' >&2; exit 1;; esac
+
+build/%.o: src/%.m src/dock.h
+	@mkdir -p build
+	xcrun --sdk macosx clang -Os -Wall -fobjc-arc -fblocks $(MIN_OS) -c "$<" -o "$@"
+
+build/bar.o build/position_menu.o: src/position.h
+build/bar.o build/bar_visibility.o: src/bar_visibility.h
+$(DESKTOP) build/workspace.o build/bar.o build/position_menu.o: src/desktops.h
+build/desktops.o build/ax_windows.o: src/ax_windows.h
+
+# The media frameworks and capture buffers live only in the on-demand viewer.
+ifneq ($(wildcard $(SDK)/System/Library/Frameworks/ScreenCaptureKit.framework/Headers/SCContentSharingPicker.h),)
+VIEWER := $(APP)/Contents/Helpers/ZigDockVideo.app
+VIDEO_BIN := $(VIEWER)/Contents/MacOS/zig-dock-video
+VIDEO_NATIVE := build/video_stream.o build/video_panel.o
+$(VIDEO_NATIVE): MIN_OS := -mmacosx-version-min=14.0
+$(VIDEO_NATIVE): src/video.h
+
+$(VIEWER)/Contents/Info.plist: VideoInfo.plist
+	@mkdir -p "$(@D)"
+	cp "$<" "$@"
+
+$(VIDEO_BIN): src/video_main.zig src/VideoGeometry.zig $(VIDEO_NATIVE) $(VIEWER)/Contents/Info.plist | check-zig
+	@mkdir -p "$(@D)"
+	"$(ZIG)" build-exe src/video_main.zig $(VIDEO_NATIVE) $(LINK) -framework ScreenCaptureKit -framework AVFoundation -framework CoreMedia -framework CoreVideo -framework QuartzCore -femit-bin="$@" $(CACHE)
+	/usr/bin/codesign --force --sign - --timestamp=none "$(VIEWER)"
+endif
+
+$(APP)/Contents/Info.plist: Info.plist
+	@mkdir -p "$(@D)"
+	cp "$<" "$@"
+
+$(APP_LICENSE): LICENSE
+	@mkdir -p "$(@D)"
+	cp "$<" "$@"
+
+$(BIN): src/main.zig src/Store.zig src/Strip.zig src/Model.zig src/Switcher.zig src/Workspaces.zig src/desktop_bridge.zig $(NATIVE) $(VIDEO_BIN) $(APP)/Contents/Info.plist $(APP_LICENSE) | check-zig
+	@mkdir -p "$(@D)"
+	"$(ZIG)" build-exe src/main.zig $(NATIVE) $(LINK) -femit-bin="$@" $(CACHE)
+	/usr/bin/codesign --force --sign - --timestamp=none "$(APP)"
+
+run: $(BIN)
+	"$(BIN)"
+
+test: | check-zig
+	"$(ZIG)" test src/model_test.zig -lc -O ReleaseSafe $(CACHE)
+
+clean:
+	rm -rf build

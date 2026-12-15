@@ -1,0 +1,6 @@
+#!/bin/bash
+# Match the fixture process's creation time, not a real process reusing its PID.
+set -eu
+pidfile=${FAKE_LAUNCHD_DIR:?}/pid/local.zigdock.agent
+[ "$#" = 4 ] && [ "$1" = -p ] && [ "$3" = -o ] && [ "$4" = lstart= ] && [ "$2" = "$(cat "$pidfile")" ] || exit 1
+exec stat -f '%Sm' -t '%a %b %e %T %Y' "$pidfile"

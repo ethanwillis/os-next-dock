@@ -1,0 +1,153 @@
+#!/bin/bash
+# use-dock zig | zig-hidden [reveal-delay-seconds] | apple
+#   zig         strict: start and verify Zig Dock (enabled at login), wait for that
+#               agent pid to report its Cmd-Tab switcher ready, then disable and boot
+#               out the Apple Dock service and check the switcher again. If the switcher
+#               is not ready or macOS refuses, both docks keep (or get back) their
+#               previous state, Apple's first, and it exits 1; when the Apple Dock was
+#               already off, a running Zig Dock is left up so a launcher remains.
+#               Restores Apple Dock preferences left by zig-hidden once the Dock is off.
+#   zig-hidden  start and verify Zig Dock, keep the Apple Dock running but autohidden
+#               with a reveal delay (default 2 s). Only com.apple.dock autohide and
+#               autohide-delay change; their first-seen values are saved once and
+#               restored by `use-dock apple` or `use-dock zig`. Apple's Cmd-Tab
+#               switcher keeps working when Zig Dock's is not ready.
+#   apple       make the Apple Dock usable (enabled, running, original preferences),
+#               then disable Zig Dock.
+set -u -o pipefail
+
+zd_src=$0
+while [ -L "$zd_src" ]; do
+	zd_dir=$(cd -P -- "$(dirname -- "$zd_src")" && pwd -P) || exit 1
+	zd_src=$(readlink -- "$zd_src") || exit 1
+	case $zd_src in /*) ;; *) zd_src=$zd_dir/$zd_src ;; esac
+done
+zd_dir=$(cd -P -- "$(dirname -- "$zd_src")" && pwd -P) || exit 1
+. "$zd_dir/dock-lib.sh" || exit 1
+zd_init use-dock "$zd_dir"
+
+usage() {
+	echo "usage: use-dock zig | zig-hidden [reveal-delay-seconds] | apple" >&2
+	exit 2
+}
+
+# Puts Zig Dock back the way it was before this run, if this run changed it.
+undo_zig() {
+	[ "$zig_was_enabled" = 1 ] || zd_zig_rollback
+}
+
+fail() {
+	zd_err "$*"
+	zd_err "Apple Dock: $(zd_apple_state)"
+	zd_err "Zig Dock:   $(zd_zig_state)"
+	exit 1
+}
+
+# A failed switch never ends with neither dock running.
+keep_a_launcher() {
+	if zd_running "$ZD_LABEL" || zd_running "$ZD_APPLE_LABEL"; then return 0; fi
+	zd_err "neither dock is running; bringing the Apple Dock back"
+	zd_apple_enable || true
+}
+
+# switcher_ready PID: the managed agent still runs as PID and reports its Cmd-Tab hook ready.
+switcher_ready() {
+	[ -n "$1" ] && zd_zig_enabled && [ "$(zd_svc_pid "$ZD_LABEL")" = "$1" ] || return 1
+	zd_switcher_read "$1"
+	[ "$ZD_SW" = ready ]
+}
+
+use_zig() {
+	local pid apple_was_on=1
+	zd_apple_stopped && apple_was_on=0
+	if ! zd_zig_enable; then
+		keep_a_launcher
+		fail "Zig Dock could not be brought up; the Apple Dock was not stopped"
+	fi
+	# The agent writes its marker only after trying to install the hook.
+	zd_wait_for "$ZD_WAIT" zd_switcher_reported
+	pid=$(zd_svc_pid "$ZD_LABEL")
+	if ! switcher_ready "$pid"; then
+		zd_err "Zig Dock's Cmd-Tab switcher is $(zd_switcher_desc "$pid")"
+		zd_switcher_fix "$pid"
+		if zd_running "$ZD_APPLE_LABEL"; then undo_zig; else zd_err "the Apple Dock is not running; leaving Zig Dock up as the launcher"; fi
+		keep_a_launcher
+		fail "refusing to disable the Apple Dock without a ready Cmd-Tab replacement"
+	fi
+	if ! zd_apple_disable; then
+		if zd_running "$ZD_APPLE_LABEL"; then undo_zig; else zd_err "Apple Dock is not running; leaving Zig Dock up"; fi
+		fail "macOS did not let the Apple Dock service be switched off; no hide fallback was applied." \
+			"To keep it running but out of the way instead, run scripts/use-dock zig-hidden"
+	fi
+	if ! switcher_ready "$pid"; then
+		zd_err "on the second check, Zig Dock's Cmd-Tab switcher is $(zd_switcher_desc "$(zd_svc_pid "$ZD_LABEL")")"
+		if [ "$apple_was_on" = 1 ]; then
+			zd_err "bringing the Apple Dock back before changing Zig Dock"
+			if zd_apple_enable; then undo_zig; else zd_err "leaving Zig Dock up as the launcher"; fi
+		fi
+		keep_a_launcher
+		zd_switcher_fix "$(zd_svc_pid "$ZD_LABEL")"
+		fail "Zig Dock lost its Cmd-Tab switcher during the switch"
+	fi
+	if zd_hidden_active && ! zd_snapshot_restore; then
+		fail "switched to Zig Dock, but the Apple Dock's saved preferences were not restored"
+	fi
+	zd_say "Zig Dock is the dock and its Cmd-Tab switcher is ready (pid $pid); the Apple Dock is disabled and stays off at login"
+}
+
+use_zig_hidden() {
+	local delay=$1 pid note=
+	zd_zig_enable || fail "Zig Dock could not be brought up; the Apple Dock was not touched"
+	if [ "$(zd_override "$ZD_APPLE_LABEL")" = disabled ] || ! zd_running "$ZD_APPLE_LABEL"; then
+		if ! zd_apple_enable; then
+			zd_running "$ZD_APPLE_LABEL" && undo_zig
+			fail "the Apple Dock could not be brought back, so it cannot be autohidden"
+		fi
+	fi
+	if ! zd_hidden_apply "$delay"; then
+		undo_zig
+		fail "the Apple Dock's autohide preferences could not be set"
+	fi
+	if [ "$ZD_PREFS_CHANGED" = 1 ] && ! zd_apple_reload_prefs; then
+		fail "preferences are set but the running Apple Dock has not picked them up"
+	fi
+	zd_say "Zig Dock is running; the Apple Dock stays running, autohidden with a ${delay}s reveal delay"
+	pid=$(zd_svc_pid "$ZD_LABEL")
+	switcher_ready "$pid" || note="; the Apple Dock's own switcher still serves Cmd-Tab"
+	zd_say "Zig Dock's Cmd-Tab switcher: $(zd_switcher_desc "$pid")$note"
+	zd_say "scripts/use-dock apple restores the original Apple Dock preferences"
+}
+
+use_apple() {
+	zd_apple_enable || fail "the Apple Dock is not usable yet, so Zig Dock was left as it is"
+	if zd_hidden_active; then
+		zd_snapshot_restore reload || fail "could not restore and reload Apple Dock preferences; Zig Dock was left as it is"
+	fi
+	zd_zig_disable || fail "the Apple Dock is back, but Zig Dock could not be fully disabled"
+	zd_say "the Apple Dock is the dock; Zig Dock is disabled"
+}
+
+[ $# -ge 1 ] || usage
+mode=$1
+shift
+case $mode in
+zig | apple) [ $# -eq 0 ] || usage ;;
+zig-hidden)
+	[ $# -le 1 ] || usage
+	delay=${1:-2}
+	case $delay in '' | .* | *. | *.*.* | *[!0-9.]*)
+		zd_die "reveal delay must be a number of seconds such as 2 or 1.5" ;;
+	esac
+	;;
+*) usage ;;
+esac
+
+zd_require_gui
+zd_lock
+zig_was_enabled=0
+zd_zig_enabled && zig_was_enabled=1
+case $mode in
+zig) use_zig ;;
+zig-hidden) use_zig_hidden "$delay" ;;
+apple) use_apple ;;
+esac
