@@ -2,8 +2,8 @@
 #import <AppKit/AppKit.h>
 #include "desktops.h"
 
-// Accessibility window registry for workspaces. Every method below and the
-// zd_ax_read/zd_ax_place functions in desktops.h run on the one serial desktop
+// Shared Accessibility registry for workspaces and persistent bar fitting.
+// Every method and the zd_ax_* functions in desktops.h run on the serial desktop
 // queue passed to init. Window tokens are the addresses of the registry's
 // canonical retained AXUIElementRefs; instance tokens are the addresses of the
 // retained NSRunningApplication objects passed to attach:. Both are forgotten in
@@ -18,6 +18,9 @@
 - (instancetype)initWithQueue:(dispatch_queue_t)queue
                         focus:(void (^)(NSRunningApplication *app, uintptr_t window))focus;
 - (instancetype)init NS_UNAVAILABLE;
+// Enable end-of-move/resize notifications only for a persistent strip.
+// An empty strip restores unmodified frames and stops fitting.
+- (void)setBar:(ZDBarLayout)bar;
 // Retains app, registers one app-level AXObserver (run-loop source on the main
 // run loop's common modes) and reports its eligible windows via zd_ws_observe.
 - (void)attach:(NSRunningApplication *)app;

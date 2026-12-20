@@ -2,11 +2,15 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "position.h"
 
 // Desktop queue only. Window and instance tokens borrow the registry's retained
 // objects; neither a token nor a row pointer may outlive its registration.
 typedef struct { double x, y, width, height; } ZDRect;
 typedef struct { ZDRect frame, usable; } ZDScreen;
+typedef struct { ZDRect strip, usable; DockEdge edge; } ZDBarLayout;
+void zd_ws_bar(const ZDBarLayout *bar); // NULL releases persistent bar adjustments
+void zd_ws_fit(uintptr_t window, const ZDRect *frame);
 typedef struct { uintptr_t app, window; uint8_t desktop; } ZDChoice;
 bool zd_ws_observe(uintptr_t app, uintptr_t window, bool hidden, bool minimized);
 void zd_ws_forget(uintptr_t window);
@@ -23,6 +27,7 @@ void zd_ws_deinit(void);
 // Read: 0 ready, 1 hidden/minimized with readable frame, 2 gone, 3 unavailable.
 uint32_t zd_ax_read(uintptr_t app, uintptr_t window, ZDRect *frame);
 bool zd_ax_place(uintptr_t window, double x, double y);
+bool zd_ax_resize(uintptr_t window, double width, double height);
 
 // Main thread only, like dock.h. Current desktop is 0 while not managing.
 bool dock_workspaces_load(void);
@@ -39,6 +44,11 @@ void zdDesktopApp(NSRunningApplication *app, bool present);
 void zdDesktopActivated(NSRunningApplication *app);
 void zdDesktopPause(bool paused);
 void zdDesktopScreensChanged(void);
+NSRect dockBarFrame(DockEdge *edge);
+// Also reported by the running agent to scripts/zig-dock status.
+typedef enum { ZDFitAutoHide = 1, ZDFitNeedsAccess, ZDFitAnotherInstance, ZDFitEnabled } ZDFittingState;
+ZDFittingState zdDesktopFitting(void);
+void zdDesktopBarChanged(bool prompt);
 void zdDesktopActivate(NSRunningApplication *app, void (^fallback)(void));
 void zdDesktopRequest(uint8_t desktop, bool send);
 void zdDesktopGather(bool recoverCorners);

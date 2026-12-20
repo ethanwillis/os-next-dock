@@ -3,8 +3,8 @@
 //! window elements and their exact application instance). Nothing is
 //! persisted. Only `observe` allocates; focus, selection, switching, sending
 //! and gathering work in place. Physical moves go through a synchronous
-//! `native` boundary with `read(app, window, *Rect) Read` and
-//! `place(window, x, y) bool`, like `Model.pin`'s storage boundary. Indices,
+//! `native` boundary with `read(app, window, *Rect) Read`,
+//! `place(window, x, y) bool` and `resize(window, width, height) bool`. Indices,
 //! never row pointers, are held across native calls, and vanished rows are
 //! removed only after a transition finishes iterating.
 const std = @import("std");
@@ -14,6 +14,44 @@ const Allocator = std.mem.Allocator;
 /// Accessibility points: origin at the primary display's top left, y down.
 pub const Rect = extern struct { x: f64, y: f64, width: f64, height: f64 };
 pub const Screen = extern struct { frame: Rect, usable: Rect };
+/// The actual strip and primary visible frame, both in Accessibility points.
+pub const Bar = extern struct {
+    strip: Rect,
+    usable: Rect,
+    edge: @import("Store.zig").Edge,
+
+    fn fit(bar: Bar, frame: Rect) Rect {
+        const u = bar.usable;
+        const s = bar.strip;
+        // Leave windows on neighbouring displays and beside the strip alone.
+        const cx = frame.x + frame.width / 2;
+        const cy = frame.y + frame.height / 2;
+        if (cx < u.x or cx >= maxX(u) or cy < u.y or cy >= maxY(u) or
+            overlap(frame.x, frame.width, s.x, s.width) == 0 or
+            overlap(frame.y, frame.height, s.y, s.height) == 0) return frame;
+
+        // Move just enough to clear the bar. Reduce only the perpendicular
+        // dimension, and only when moving alone cannot make the window fit.
+        var result = frame;
+        switch (bar.edge) {
+            .top, .bottom => {
+                const lo = if (bar.edge == .top) maxY(s) else u.y;
+                const hi = if (bar.edge == .bottom) s.y else maxY(u);
+                if (hi <= lo) return frame;
+                result.height = @min(frame.height, hi - lo);
+                result.y = std.math.clamp(frame.y, lo, @max(lo, hi - result.height));
+            },
+            .left, .right => {
+                const lo = if (bar.edge == .left) maxX(s) else u.x;
+                const hi = if (bar.edge == .right) s.x else maxX(u);
+                if (hi <= lo) return frame;
+                result.width = @min(frame.width, hi - lo);
+                result.x = std.math.clamp(frame.x, lo, @max(lo, hi - result.width));
+            },
+        }
+        return result;
+    }
+};
 /// All zero when nothing qualifies.
 pub const Choice = extern struct { app: usize = 0, window: usize = 0, desktop: u8 = 0 };
 pub const Point = struct { x: f64, y: f64 };
@@ -43,12 +81,16 @@ const Window = struct {
     minimized: bool = false,
     original: ?Point = null, // live origin saved before our first write; set = we own the position
     parked: ?Point = null, // actual readback after parking, not the requested point
+    // Independent of parking: the parked origin can itself be a fitted one.
+    fit: ?struct { original: Rect, applied: Rect, revision: u64 } = null,
 };
 
 allocator: Allocator,
 windows: std.ArrayList(Window) = .empty,
 current: u8 = 1,
 stamp: u64 = 0,
+bar: ?Bar = null,
+bar_revision: u64 = 0,
 /// Set by an incomplete placement; only a gather that resolves every owned
 /// origin clears it. New switches and sends are refused meanwhile.
 blocked: bool = false,
@@ -88,6 +130,64 @@ pub fn observe(self: *Workspaces, app: usize, window: usize, hidden: bool, minim
 /// Call before the native token is released.
 pub fn forget(self: *Workspaces, window: usize) void {
     if (self.find(window)) |i| _ = self.windows.swapRemove(i);
+}
+
+/// A null bar releases only geometry we still own. Parked windows catch up
+/// after restoration; a layout change must never pull one out of its corner.
+pub fn setBar(self: *Workspaces, bar: ?Bar, native: anytype) void {
+    self.bar = bar;
+    self.bar_revision += 1;
+    for (self.windows.items, 0..) |row, i| {
+        if (row.original != null or (bar == null and row.fit == null)) continue;
+        var frame: Rect = undefined;
+        switch (native.read(row.app, row.window, &frame)) {
+            .ready => {},
+            .unavailable => if (bar != null) continue,
+            else => continue,
+        }
+        self.adjust(i, frame, native);
+    }
+}
+
+/// Admission, activation and completed AX move/resize events supply the live
+/// frame. Never infer ownership from a notification's timing.
+pub fn fitWindow(self: *Workspaces, window: usize, frame: Rect, native: anytype) void {
+    const i = self.find(window) orelse return;
+    const row = self.windows.items[i];
+    if (row.original == null and !row.hidden and !row.minimized) self.adjust(i, frame, native);
+}
+
+fn adjust(self: *Workspaces, i: usize, frame: Rect, native: anytype) void {
+    if (self.bar == null and self.windows.items[i].fit == null) return;
+    const row = self.windows.items[i];
+    var source = frame;
+    if (row.fit) |saved| {
+        if (std.meta.eql(frame, saved.applied)) {
+            // Includes notifications generated by our own AX writes, even
+            // when an app snapped the requested size to its own minimum.
+            if (saved.revision == self.bar_revision) return;
+            source = saved.original;
+        }
+        self.windows.items[i].fit = null; // a user edit supersedes the old baseline
+    }
+    const target = if (self.bar) |bar| bar.fit(source) else source;
+    const fitting = !std.meta.eql(source, target);
+    var actual = frame;
+    if (!std.meta.eql(frame, target)) {
+        // Shrink before moving, grow afterwards. Changing from a horizontal
+        // to a vertical edge can require both in the same transition.
+        const w = @min(frame.width, target.width);
+        const h = @min(frame.height, target.height);
+        if ((w != frame.width or h != frame.height) and !native.resize(row.window, w, h)) return;
+        if (frame.x != target.x or frame.y != target.y) _ = native.place(row.window, target.x, target.y);
+        if (target.width > w or target.height > h) _ = native.resize(row.window, target.width, target.height);
+        if (!fitting) return;
+        switch (native.read(row.app, row.window, &actual)) {
+            .ready, .unavailable => {},
+            else => return,
+        }
+    }
+    if (fitting) self.windows.items[i].fit = .{ .original = source, .applied = actual, .revision = self.bar_revision };
 }
 
 /// Records genuine focus. A focused window we do not displace is visibly where
@@ -268,12 +368,18 @@ fn sweep(self: *Workspaces) void {
 
 const Outcome = enum { moved, skipped, gone, failed };
 
-/// Reads the window after a write; true when it sits at `target`.
+/// Confirm the workspace move before applying any pending bar change.
 fn confirm(self: *Workspaces, i: usize, target: Point, native: anytype) bool {
     const row = self.windows.items[i];
     var frame: Rect = undefined;
-    return switch (native.read(row.app, row.window, &frame)) {
-        .ready, .unavailable => validRect(frame) and near(origin(frame), target),
+    const state = native.read(row.app, row.window, &frame);
+    return switch (state) {
+        .ready, .unavailable => blk: {
+            if (!validRect(frame) or !near(origin(frame), target)) break :blk false;
+            self.disown(i);
+            if (state == .ready or self.bar == null) self.adjust(i, frame, native);
+            break :blk true;
+        },
         .gone => blk: {
             self.windows.items[i].desktop = vanished;
             break :blk true;
@@ -303,7 +409,6 @@ fn restore(self: *Workspaces, i: usize, screens: []const Screen, native: anytype
     _ = native.place(row.window, target.x, target.y);
     if (!self.confirm(i, target, native)) return .failed;
     if (self.windows.items[i].desktop == vanished) return .gone;
-    self.disown(i);
     return .moved;
 }
 
@@ -443,6 +548,7 @@ const Fake = struct {
         /// The next accepted write lands here instead (macOS adjusted it).
         lands: ?Point = null,
         refuse: bool = false,
+        min_height: f64 = 0,
     };
     entries: [8]Entry = undefined,
     len: usize = 0,
@@ -468,6 +574,15 @@ const Fake = struct {
         if (e.state == .gone or e.state == .unsupported) return e.state;
         frame.* = e.frame;
         return e.state;
+    }
+
+    pub fn resize(self: *Fake, window: usize, width: f64, height: f64) bool {
+        self.writes += 1;
+        const e = self.get(window);
+        if (e.refuse or e.state == .gone or e.state == .unsupported) return false;
+        e.frame.width = width;
+        e.frame.height = @max(height, e.min_height);
+        return true;
     }
 
     pub fn place(self: *Fake, window: usize, x: f64, y: f64) bool {
@@ -516,6 +631,166 @@ fn setup(ws: *Workspaces, fake: *Fake) !void {
     try t.expect(try ws.observe(browser, wa, false, false));
     try t.expect(try ws.observe(browser, wb, false, false));
     try t.expect(try ws.observe(editor, wc, false, false));
+}
+
+const bottom_bar = Bar{ .edge = .bottom, .usable = one[0].usable, .strip = .{ .x = 660, .y = 1016, .width = 600, .height = 64 } };
+const left_bar = Bar{ .edge = .left, .usable = one[0].usable, .strip = .{ .x = 0, .y = 250, .width = 48, .height = 600 } };
+
+test "persistent strip uses real depth at each edge, releases old space and restores on auto-hide" {
+    var ws: Workspaces = .{ .allocator = t.allocator };
+    defer ws.deinit();
+    var fake: Fake = .{};
+    fake.add(wa, 0, 25);
+    const entry = fake.get(wa);
+    const full = one[0].usable;
+    entry.frame = full;
+    _ = try ws.observe(browser, wa, false, false);
+    ws.fitWindow(wa, full, &fake);
+    try t.expectEqual(0, fake.writes);
+    ws.setBar(bottom_bar, &fake);
+    try t.expectEqual(Rect{ .x = 0, .y = 25, .width = 1920, .height = 991 }, entry.frame);
+    var top = bottom_bar;
+    top.edge = .top;
+    top.strip.y = 25;
+    ws.setBar(top, &fake);
+    try t.expectEqual(Rect{ .x = 0, .y = 89, .width = 1920, .height = 991 }, entry.frame);
+    ws.setBar(left_bar, &fake);
+    try t.expectEqual(Rect{ .x = 48, .y = 25, .width = 1872, .height = 1055 }, entry.frame);
+    var right = left_bar;
+    right.edge = .right;
+    right.strip.x = 1872;
+    ws.setBar(right, &fake);
+    try t.expectEqual(Rect{ .x = 0, .y = 25, .width = 1872, .height = 1055 }, entry.frame);
+    ws.setBar(null, &fake);
+    try t.expectEqual(full, entry.frame);
+    const writes = fake.writes;
+    ws.fitWindow(wa, full, &fake);
+    try t.expectEqual(writes, fake.writes);
+}
+
+test "pinning a hidden side bar then moving it to Bottom refits existing windows and later maximizes" {
+    var ws: Workspaces = .{ .allocator = t.allocator };
+    defer ws.deinit();
+    var fake: Fake = .{};
+    fake.add(wa, 0, 25);
+    fake.add(wb, 700, 480);
+    const big = fake.get(wa);
+    big.frame = one[0].usable;
+    _ = try ws.observe(browser, wa, false, false);
+    _ = try ws.observe(editor, wb, false, false);
+    ws.fitWindow(wa, big.frame, &fake);
+    try t.expectEqual(0, fake.writes);
+
+    var right = left_bar;
+    right.edge = .right;
+    right.strip.x = 1872;
+    ws.setBar(right, &fake);
+    try t.expectEqual(1872, big.frame.width);
+    ws.setBar(bottom_bar, &fake);
+    const fitted = Rect{ .x = 0, .y = 25, .width = 1920, .height = 991 };
+    try t.expectEqual(fitted, big.frame);
+    try expectAt(&fake, wb, 700, 416);
+
+    // An app's zoom replaces its old, shifted frame with the whole usable screen.
+    const small = fake.get(wb);
+    small.frame = one[0].usable;
+    ws.fitWindow(wb, small.frame, &fake);
+    try t.expectEqual(fitted, small.frame);
+    const writes = fake.writes;
+    ws.fitWindow(wb, small.frame, &fake);
+    try t.expectEqual(writes, fake.writes);
+    ws.setBar(null, &fake);
+    try t.expectEqual(one[0].usable, small.frame);
+    try t.expectEqual(one[0].usable, big.frame);
+}
+
+test "small windows slide; manual edits supersede fitting, other displays and strip neighbours stay put" {
+    var ws: Workspaces = .{ .allocator = t.allocator };
+    defer ws.deinit();
+    var fake: Fake = .{};
+    ws.setBar(bottom_bar, &fake);
+    fake.add(wa, 700, 480);
+    _ = try ws.observe(browser, wa, false, false);
+    const entry = fake.get(wa);
+    ws.fitWindow(wa, entry.frame, &fake);
+    try t.expectEqual(Rect{ .x = 700, .y = 416, .width = 800, .height = 600 }, entry.frame);
+    entry.frame.y = 150;
+    ws.setBar(null, &fake);
+    try expectAt(&fake, wa, 700, 150);
+    entry.frame = .{ .x = 0, .y = 480, .width = 660, .height = 600 };
+    ws.setBar(bottom_bar, &fake);
+    try expectAt(&fake, wa, 0, 480);
+    entry.frame = .{ .x = -700, .y = 300, .width = 800, .height = 600 };
+    ws.setBar(left_bar, &fake);
+    try expectAt(&fake, wa, -700, 300);
+    try t.expectEqual(1, fake.writes);
+}
+
+test "a new user resize becomes the baseline as the strip shrinks or moves away" {
+    var ws: Workspaces = .{ .allocator = t.allocator };
+    defer ws.deinit();
+    var fake: Fake = .{};
+    fake.add(wa, 700, 480);
+    const entry = fake.get(wa);
+    _ = try ws.observe(browser, wa, false, false);
+    ws.setBar(bottom_bar, &fake);
+    const user = Rect{ .x = 500, .y = 30, .width = 280, .height = 1050 };
+    entry.frame = user;
+    ws.fitWindow(wa, user, &fake);
+    try t.expectEqual(Rect{ .x = 500, .y = 25, .width = 280, .height = 991 }, entry.frame);
+    var smaller = bottom_bar;
+    smaller.strip.y = 1036;
+    smaller.strip.height = 44;
+    ws.setBar(smaller, &fake);
+    try t.expectEqual(1011, entry.frame.height);
+    smaller.strip.x = 800;
+    smaller.strip.width = 320;
+    ws.setBar(smaller, &fake);
+    try t.expectEqual(user, entry.frame);
+}
+
+test "fitting skips unavailable windows and accepts application constraints without a resize loop" {
+    var ws: Workspaces = .{ .allocator = t.allocator };
+    defer ws.deinit();
+    var fake: Fake = .{};
+    try setup(&ws, &fake);
+    for ([_]usize{ wa, wb, wc }) |w| fake.get(w).frame = one[0].usable;
+    fake.get(wa).state = .unavailable;
+    fake.get(wb).state = .unsupported;
+    fake.get(wc).min_height = 1000;
+    ws.setBar(bottom_bar, &fake);
+    try t.expectEqual(one[0].usable, fake.get(wa).frame);
+    try t.expectEqual(one[0].usable, fake.get(wb).frame);
+    try t.expectEqual(1000, fake.get(wc).frame.height);
+    ws.fitWindow(wc, fake.get(wc).frame, &fake);
+    try t.expectEqual(1, fake.writes);
+    fake.get(wa).state = .ready;
+    ws.fitWindow(wa, fake.get(wa).frame, &fake);
+    try t.expectEqual(991, fake.get(wa).frame.height);
+    ws.setBar(null, &fake);
+    try t.expectEqual(one[0].usable, fake.get(wc).frame);
+}
+
+test "a parked window picks up persistent mode and releases it only after returning" {
+    var ws: Workspaces = .{ .allocator = t.allocator };
+    defer ws.deinit();
+    var fake: Fake = .{};
+    fake.add(wa, 0, 25);
+    const entry = fake.get(wa);
+    entry.frame = one[0].usable;
+    _ = try ws.observe(browser, wa, false, false);
+    try t.expectEqual(Result.ok, ws.change(2, wa, &one, &fake));
+    ws.setBar(left_bar, &fake);
+    ws.fitWindow(wa, entry.frame, &fake);
+    try expectAt(&fake, wa, corner.x, corner.y);
+    try t.expectEqual(Result.ok, ws.change(2, 0, &one, &fake));
+    try expectAt(&fake, wa, 48, 25);
+    try t.expectEqual(1872, entry.frame.width);
+    try t.expectEqual(Result.ok, ws.change(1, 0, &one, &fake));
+    ws.setBar(null, &fake);
+    try expectAt(&fake, wa, corner.x, corner.y);
+    try t.expectEqual(Result.ok, ws.change(2, 0, &one, &fake));
+    try t.expectEqual(one[0].usable, entry.frame);
 }
 
 test "sending one window stays on the source; switching restores only that window; new windows join the active desktop" {

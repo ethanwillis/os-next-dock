@@ -53,7 +53,7 @@ print)
 		exit 113
 	fi
 	printf '%s = {\n\tpath = %s\n' "$1" "$(cat "$S/loaded/$l")"
-	if [ "$l" = local.zigdock.agent ]; then
+	if [ "$l" = local.zigdock.agent ] || [ "$l" = local.zigdock.fullscreen ]; then
 		printf '\tprogram = %s\n' "$(plutil -extract ProgramArguments.0 raw -o - "$(cat "$S/loaded/$l")" 2>/dev/null)"
 	fi
 	if [ -f "$S/pid/$l" ]; then

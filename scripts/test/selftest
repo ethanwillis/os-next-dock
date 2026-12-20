@@ -43,6 +43,21 @@ AGENT="$ZIGDOCK_LAUNCH_AGENTS_DIR/local.zigdock.agent.plist"
 SNAP="$ZIGDOCK_STATE_DIR/apple-dock-hidden-prefs"
 APPLE=com.apple.Dock.agent
 ZIG=local.zigdock.agent
+FS=local.zigdock.fullscreen
+FS_AGENT=$ZIGDOCK_LAUNCH_AGENTS_DIR/$FS.plist
+fs_exe="$proj/build/ZigDock.app/Contents/Helpers/zig-dock-fullscreen"
+mkdir -p "${fs_exe%/*}" || exit 1
+cat >"$fs_exe" <<'EOF'
+#!/bin/bash
+if [ "$1" = supported ]; then exit "${FAKE_FS_SUPPORT:-0}"; fi
+[ "$2" = "$(cat "$FAKE_LAUNCHD_DIR/pid/local.zigdock.fullscreen")" ] || exit 1
+case $1 in
+status) exit "${FAKE_FS_STATUS:-0}" ;;
+drain) exit "${FAKE_FS_DRAIN:-0}" ;;
+*) exit 1 ;;
+esac
+EOF
+chmod +x "$fs_exe" || exit 1
 MARKER="$HOME/Library/Application Support/ZigDock/switcher.status"
 mkdir -p "$HOME" "$L/loaded" "$L/pid" "$L/override" "$T/prefs" || exit 1
 
@@ -101,6 +116,8 @@ zig_on() { [ -f "$AGENT" ] && loaded "$ZIG" && running "$ZIG" && ! override "$ZI
 zig_off() { [ ! -e "$AGENT" ] && unloaded "$ZIG" && override "$ZIG" disabled; }
 apple_on() { loaded "$APPLE" && running "$APPLE" && ! override "$APPLE" disabled; }
 apple_off() { unloaded "$APPLE" && stopped "$APPLE" && override "$APPLE" disabled; }
+fs_on() { running "$FS" && [ "$(cat "$L/loaded/$FS")" = "$FS_AGENT" ] && [ "$(plutil -extract ProgramArguments.0 raw -o - "$FS_AGENT")" = "$fs_exe" ]; }
+fs_off() { unloaded "$FS" && [ ! -e "$FS_AGENT" ] && [ ! -e "$ZIGDOCK_STATE_DIR/$FS.plist" ]; }
 agent_program_is_exe() { [ "$(plutil -extract ProgramArguments.0 raw -o - "$AGENT")" = "$exe" ]; }
 no_tmp_left() { [ -z "$(find "$ZIGDOCK_LAUNCH_AGENTS_DIR" -name '.*tmp*' 2>/dev/null)" ]; }
 # in_order A B: the first launchctl call matching A precedes the first matching B.
@@ -170,16 +187,24 @@ check "snapshot gone" [ ! -e "$SNAP" ]
 check "Zig Dock disabled" zig_off
 check "Apple Dock running" apple_on
 step "zig-hidden before strict" 0 use-dock zig-hidden
+: >"$L/calls.log"
 step "strict zig" 0 use-dock zig
+check "fullscreen installed after Apple released the endpoint" in_order "bootout .*com[.]apple[.]Dock[.]agent" "bootstrap .*local[.]zigdock[.]fullscreen[.]plist"
+check "fullscreen starts at login from this bundle" fs_on
+fs_pid=$(cat "$L/pid/$FS")
 check "Zig Dock running" zig_on
 check "Apple Dock disabled" apple_off
 check "hidden prefs restored" pref autohide boolean 0
 check "reveal delay absent" pref autohide-delay absent
 check "snapshot gone" [ ! -e "$SNAP" ]
 step "strict zig again" 0 use-dock zig
+check "repeat preserves the fullscreen session" [ "$(cat "$L/pid/$FS")" = "$fs_pid" ]
+faulty FAKE_FS_DRAIN 75 "active window blocks switching to Apple" 1 use-dock apple
+check "both ZigDock services retained" fs_on
 check "still Zig only" zig_on
 check "still Apple off" apple_off
 step "apple" 0 use-dock apple
+check "fullscreen removed from login" fs_off
 check "Apple Dock back" apple_on
 check "Zig Dock disabled" zig_off
 step "bad delay" 1 use-dock zig-hidden 1.2.3
@@ -230,6 +255,58 @@ step "Zig Dock off too" 0 zig-dock disable
 faulty FAKE_CRASH "$ZIG" "strict zig with no dock and a crashing Zig Dock" 1 use-dock zig
 check "Apple Dock brought back" apple_on
 check "Zig Dock rolled back" zig_off
+
+echo "== fullscreen companion and standalone preview"
+faulty FAKE_FS_STATUS 1 "failed managed listener" 1 use-dock zig
+check "no failed fullscreen login item" fs_off
+check "Apple restored on listener failure" apple_on
+check "launcher rolled back with helper" zig_off
+faulty FAKE_FS_SUPPORT 1 "launcher-only on unsupported macOS" 0 use-dock zig
+check "no incompatible endpoint installed" fs_off
+check "launcher still usable" zig_on
+step "restore Apple after launcher-only" 0 use-dock apple
+step "refuse while Apple owns the endpoint" 1 fullscreen start
+check "Apple still running" apple_on
+step "stop Apple first" 0 apple-dock disable
+faulty FAKE_FS_SUPPORT 1 "unsupported interface refuses startup" 1 fullscreen start
+check "unsupported helper never loaded" unloaded "$FS"
+faulty FAKE_FS_STATUS 1 "unresponsive listener rolls back" 1 fullscreen start
+check "no listener left behind" unloaded "$FS"
+step "start in the current session only" 0 fullscreen start
+check "no login item" [ ! -e "$ZIGDOCK_LAUNCH_AGENTS_DIR/$FS.plist" ]
+step "verify running service" 0 fullscreen status
+faulty FAKE_FS_DRAIN 75 "do not replace active preview" 1 use-dock zig
+check "preview retained" running "$FS"
+check "no competing login service" [ ! -e "$FS_AGENT" ]
+step "promote idle preview" 0 use-dock zig
+check "now installed at login" fs_on
+check "old session plist removed" [ ! -e "$ZIGDOCK_STATE_DIR/$FS.plist" ]
+faulty FAKE_FS_DRAIN 75 "active presentation blocks disabling" 1 zig-dock disable
+check "launcher retained on busy" zig_on
+check "companion retained on busy" fs_on
+step "disable both ZigDock agents" 0 zig-dock disable
+check "no companion left at login" fs_off
+step "reinstall both" 0 use-dock zig
+step "switch to hidden Apple" 0 use-dock zig-hidden
+check "helper released for hidden mode" fs_off
+step "restore Apple after hidden" 0 use-dock apple
+step "stop Apple for session tests" 0 apple-dock disable
+step "start preview again" 0 fullscreen start
+faulty FAKE_FS_DRAIN 75 "active presentation blocks handoff" 1 apple-dock enable
+check "listener still serving" running "$FS"
+faulty FAKE_FS_DRAIN 1 "unverifiable session blocks stop" 1 fullscreen stop
+check "unresponsive listener retained" running "$FS"
+check "Apple remains disabled" apple_off
+faulty FAKE_REFUSE_BOOTOUT "$FS" "bootout refused" 1 fullscreen stop
+check "failed stop retained service" running "$FS"
+: >"$L/calls.log"
+step "hand back to Apple" 0 apple-dock enable
+check "fullscreen unloaded before Apple starts" in_order "bootout .*local[.]zigdock[.]fullscreen" "bootstrap .*com[.]apple[.]Dock[.]plist"
+check "no session plist left" [ ! -e "$ZIGDOCK_STATE_DIR/$FS.plist" ]
+printf '%s' "$AGENT" >"$L/loaded/$FS"
+step "refuse to boot out another service" 1 fullscreen stop
+check "unrelated loaded job kept" loaded "$FS"
+rm -f -- "$L/loaded/$FS"
 
 echo "== failures and guards"
 faulty FAKE_CRASH "$ZIG" "crashing Zig Dock" 1 zig-dock enable

@@ -6,6 +6,7 @@
 #               is not ready or macOS refuses, both docks keep (or get back) their
 #               previous state, Apple's first, and it exits 1; when the Apple Dock was
 #               already off, a running Zig Dock is left up so a launcher remains.
+#               On compatible systems, install the fullscreen companion after handoff.
 #               Restores Apple Dock preferences left by zig-hidden once the Dock is off.
 #   zig-hidden  start and verify Zig Dock, keep the Apple Dock running but autohidden
 #               with a reveal delay (default 2 s). Only com.apple.dock autohide and
@@ -58,8 +59,10 @@ switcher_ready() {
 }
 
 use_zig() {
-	local pid apple_was_on=1
+	local pid apple_was_on=1 fullscreen=0
 	zd_apple_stopped && apple_was_on=0
+	[ -x "$ZD_FS_EXE" ] || fail "fullscreen helper missing; build ZigDock with make first"
+	if "$ZD_FS_EXE" supported; then fullscreen=1; else zd_say "fullscreen unavailable on this system; continuing with the launcher only"; fi
 	if ! zd_zig_enable; then
 		keep_a_launcher
 		fail "Zig Dock could not be brought up; the Apple Dock was not stopped"
@@ -70,7 +73,11 @@ use_zig() {
 	if ! switcher_ready "$pid"; then
 		zd_err "Zig Dock's Cmd-Tab switcher is $(zd_switcher_desc "$pid")"
 		zd_switcher_fix "$pid"
-		if zd_running "$ZD_APPLE_LABEL"; then undo_zig; else zd_err "the Apple Dock is not running; leaving Zig Dock up as the launcher"; fi
+		if zd_running "$ZD_APPLE_LABEL" || [ "${ZD_PRIOR_LOADED:-0}" = 1 ]; then
+			undo_zig
+		else
+			zd_err "the Apple Dock is not running; leaving Zig Dock up as the launcher"
+		fi
 		keep_a_launcher
 		fail "refusing to disable the Apple Dock without a ready Cmd-Tab replacement"
 	fi
@@ -89,6 +96,15 @@ use_zig() {
 		zd_switcher_fix "$(zd_svc_pid "$ZD_LABEL")"
 		fail "Zig Dock lost its Cmd-Tab switcher during the switch"
 	fi
+	if [ "$fullscreen" = 1 ] && ! zd_fullscreen_start login; then
+		if [ "$apple_was_on" = 1 ]; then
+			if zd_apple_enable; then undo_zig; else zd_err "leaving Zig Dock up as the launcher"; fi
+		elif [ "${ZD_PRIOR_LOADED:-0}" = 1 ]; then
+			undo_zig
+		fi
+		keep_a_launcher
+		fail "could not enable fullscreen at login"
+	fi
 	if zd_hidden_active && ! zd_snapshot_restore; then
 		fail "switched to Zig Dock, but the Apple Dock's saved preferences were not restored"
 	fi
@@ -98,11 +114,9 @@ use_zig() {
 use_zig_hidden() {
 	local delay=$1 pid note=
 	zd_zig_enable || fail "Zig Dock could not be brought up; the Apple Dock was not touched"
-	if [ "$(zd_override "$ZD_APPLE_LABEL")" = disabled ] || ! zd_running "$ZD_APPLE_LABEL"; then
-		if ! zd_apple_enable; then
-			zd_running "$ZD_APPLE_LABEL" && undo_zig
-			fail "the Apple Dock could not be brought back, so it cannot be autohidden"
-		fi
+	if ! zd_apple_enable; then
+		zd_running "$ZD_APPLE_LABEL" && undo_zig
+		fail "the Apple Dock could not be brought back, so it cannot be autohidden"
 	fi
 	if ! zd_hidden_apply "$delay"; then
 		undo_zig

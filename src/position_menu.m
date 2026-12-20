@@ -15,7 +15,7 @@ enum { kEdgeCount = sizeof kEdgeTitles / sizeof *kEdgeTitles };
 static NSStatusItem *gItem;
 static ZDPositionMenu *gTarget;
 static NSMenu *gMenu;
-static NSMenuItem *gVisibilityItem, *gAutoHideItem;
+static NSMenuItem *gVisibilityItem, *gAutoHideItem, *gFitAccessItem;
 // Checkmarks go through this list, never through tags: separators, the header
 // and the auto-hide items all carry tag 0, which is DockEdgeBottom.
 static NSMenuItem *gEdgeItems[kEdgeCount];
@@ -78,8 +78,20 @@ static BOOL wantsSettings(void) {
     gVisibilityItem.title = visible ? @"Hide Dock" : @"Show Dock";
     gVisibilityItem.tag = !visible; // what choosing it asks for
     gAutoHideItem.state = autoHides ? NSControlStateValueOn : NSControlStateValueOff;
+    gFitAccessItem.hidden = autoHides;
+    if (!autoHides) {
+        ZDFittingState state = zdDesktopFitting();
+        gFitAccessItem.enabled = state == ZDFitNeedsAccess;
+        gFitAccessItem.title = state == ZDFitEnabled ? @"Window Fitting: On" :
+                               state == ZDFitAnotherInstance ? @"Window Fitting: Close Other ZigDock" :
+                               @"Allow Window Fitting…";
+    }
     for (NSInteger edge = 0; edge < kEdgeCount; edge++)
         gEdgeItems[edge].state = edge == (NSInteger)gEdge ? NSControlStateValueOn : NSControlStateValueOff;
+}
+
+- (void)allowWindowFitting:(id)sender {
+    zdDesktopBarChanged(true);
 }
 
 // Explicit direction: the bar may have changed while the menu was open.
@@ -133,6 +145,7 @@ DockEdge dockInstallPositionMenu(void) {
     gMenu.delegate = gTarget;
     gVisibilityItem = addItem(@"Show Dock", @selector(setVisibility:));
     gAutoHideItem = addItem(@"Automatically Hide Dock", @selector(toggleAutoHide:));
+    gFitAccessItem = addItem(@"Allow Window Fitting…", @selector(allowWindowFitting:));
     [gMenu addItem:NSMenuItem.separatorItem];
     if (@available(macOS 14.0, *)) {
         [gMenu addItem:[NSMenuItem sectionHeaderWithTitle:@"Position on Screen"]];

@@ -1,4 +1,5 @@
 #import "bar_visibility.h"
+#import "fullscreen_notice.h"
 
 static const NSTimeInterval kTravelTime = 6;    // menu bar to the chosen edge
 static const NSTimeInterval kExitGrace = 0.45;  // tolerate overshooting an icon
@@ -8,16 +9,52 @@ static const NSTimeInterval kExitGrace = 0.45;  // tolerate overshooting an icon
     NSTimer *_hideTimer;
     id _outsideClicks;
     BOOL _entered;
+    int _presentationToken;
 }
 
 - (instancetype)initWithBar:(NSView<ZDBarInteraction> *)bar {
     if ((self = [super init])) {
         _bar = bar;
+        _autoHides = YES; // no space reserved until the saved setting is applied
+        _presentationToken = NOTIFY_TOKEN_INVALID;
         [bar addTrackingArea:[[NSTrackingArea alloc] initWithRect:NSZeroRect
             options:NSTrackingInVisibleRect | NSTrackingActiveAlways | NSTrackingMouseEnteredAndExited | NSTrackingEnabledDuringMouseDrag
               owner:self userInfo:nil]];
     }
     return self;
+}
+
+- (void)dealloc {
+    if (_presentationToken != NOTIFY_TOKEN_INVALID) notify_cancel(_presentationToken);
+}
+
+// A same-desktop fullscreen window doesn't get Space-based panel exclusion.
+// Keep ordinary windows fitted; only the panel's presentation changes.
+- (void)presentPersistentBar {
+    NSWindow *panel = _bar.window;
+    uint64_t count = 0;
+    if (_presentationToken != NOTIFY_TOKEN_INVALID) notify_get_state(_presentationToken, &count);
+    if (count) {
+        if (panel.visible) [panel orderOut:nil];
+    } else if (!panel.visible) [panel orderFrontRegardless];
+}
+
+- (void)watchFrontmostApp:(NSNotification *)note {
+    if (_presentationToken != NOTIFY_TOKEN_INVALID) {
+        notify_cancel(_presentationToken);
+        _presentationToken = NOTIFY_TOKEN_INVALID;
+    }
+    if (_autoHides) return;
+    pid_t pid = NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
+    if (pid > 0) {
+        __weak ZDBarVisibility *weakSelf = self;
+        NSString *key = zdPresentationName(pid, CGMainDisplayID());
+        notify_register_dispatch(key.UTF8String, &_presentationToken, dispatch_get_main_queue(), ^(int token) {
+            ZDBarVisibility *owner = weakSelf;
+            if (owner && owner->_presentationToken == token) [owner presentPersistentBar];
+        });
+    }
+    [self presentPersistentBar];
 }
 
 - (BOOL)pointerInside {
@@ -98,7 +135,12 @@ static const NSTimeInterval kExitGrace = 0.45;  // tolerate overshooting an icon
     NSWindowCollectionBehavior base = panel.collectionBehavior & ~(NSWindowCollectionBehaviorFullScreenAuxiliary | NSWindowCollectionBehaviorFullScreenNone);
     // In a native full-screen Space, only a deliberately summoned bar may overlay the app.
     panel.collectionBehavior = base | (enabled ? NSWindowCollectionBehaviorFullScreenAuxiliary : NSWindowCollectionBehaviorFullScreenNone);
-    if (!enabled) [panel orderFrontRegardless];
-    else if (panel.visible) [panel orderOut:nil];
+    NSNotificationCenter *events = NSNotificationCenter.defaultCenter;
+    [events removeObserver:self name:NSApplicationDidChangeScreenParametersNotification object:nil];
+    if (!enabled) {
+        [NSWorkspace.sharedWorkspace.notificationCenter addObserver:self selector:@selector(watchFrontmostApp:) name:NSWorkspaceDidActivateApplicationNotification object:nil];
+        [events addObserver:self selector:@selector(watchFrontmostApp:) name:NSApplicationDidChangeScreenParametersNotification object:nil];
+    } else if (panel.visible) [panel orderOut:nil];
+    [self watchFrontmostApp:nil];
 }
 @end

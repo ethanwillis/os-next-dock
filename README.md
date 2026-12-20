@@ -22,13 +22,45 @@ If Zig isn’t on PATH, `make` also checks Homebrew’s standard locations. To s
 - Drag a local `.app` from Finder onto the strip. The blue marker shows where it will be pinned. Drag along the strip to reorder: sideways on Top/Bottom, up or down on Left/Right.
 - Click an icon to open or reactivate the app. A dot means it is running. Pinned apps come first (from the left on a row, from the top on a column); unpinned running apps follow the divider. To pin a running app, drag it before the divider or right-click and choose **Keep in Dock**.
 - Drag a pin away from the strip and release, or right-click and choose **Remove from Dock**, to unpin it. This never deletes or quits the app. A running app moves across the divider and disappears only when its last instance exits.
-- The bar centers on the chosen edge of the primary display’s usable area. Top sits below the menu bar. Icons stay upright and shrink or scroll to fit. ZigDock does not reserve desktop space or resize any application windows.
+- Right-click a running app and choose **Force Quit…** to stop it without saving. Confirm **Force Quit** or choose **Cancel**. If several instances share an icon, this targets the most recently active live instance when you opened the menu. Pinned apps stay pinned.
+- The bar centers on the chosen edge of the primary display’s usable area. Top sits below the menu bar. Icons stay upright and shrink or scroll to fit.
+
+### Fitting windows around a persistent Dock
+
+Uncheck **Automatically Hide Dock** and choose **Allow Window Fitting…** in Dock settings. Enable the installed ZigDock in **System Settings → Privacy & Security → Accessibility**. Reopen the Dock menu and look for **Window Fitting: On**, or check `./scripts/zig-dock status`. Cmd-Tab readiness does not imply window access. Run only one ZigDock instance. Workspaces can stay off.
+
+After an ad-hoc rebuild, macOS can show an enabled entry for the old build while denying access to the new one. Remove the outdated ZigDock entry with **−**, then drag this project’s `build/ZigDock.app` from Finder into the list and enable it. If you have a code signing identity, use the same one across builds with `make SIGN_IDENTITY="Apple Development: …"` to keep a stable identity.
+
+ZigDock moves overlapping windows just far enough to clear the bar. If moving isn’t enough, it reduces the height for Top/Bottom or the width for Left/Right. It checks existing windows, new windows and the final frame after moving, resizing or maximizing. Windows beside the strip, windows centered on other displays, dialogs and fullscreen video are left alone. Apps that restrict positioning or enforce minimum sizes may still overlap.
+
+Changing edges, turning auto-hide back on or quitting normally releases the space. ZigDock restores a window only if it still has the frame ZigDock gave it. With auto-hide on, even a visible, temporarily summoned Dock leaves windows alone. Without Accessibility access the persistent bar still works, but it can cover windows. This does not change macOS’s system-wide usable screen area.
 
 The bar follows regular GUI apps, not background processes or menu-bar helpers. It identifies an app by its resolved bundle path: two copies in different directories are distinct. Pins survive restarts and disconnected volumes. If you move a pinned app, remove the old pin and drop the new one.
 
+## Fullscreen without Apple’s Dock (macOS 14)
+
+`./scripts/use-dock zig` starts the fullscreen service now and at login on compatible macOS 14 builds. Use the normal green button, Control-Command-F or the player’s own fullscreen button. Reopen an app if it cached the missing service. No Accessibility or screen recording permission is required for this feature.
+
+To test fullscreen for one session without installing it, first make sure Apple’s Dock is already disabled and unloaded. From the project directory after `make`:
+
+```sh
+./scripts/fullscreen start
+./scripts/fullscreen status
+# Exit fullscreen before stopping the service.
+./scripts/fullscreen stop
+```
+
+`fullscreen status` shows whether the service starts at login. `fullscreen stop` also removes the fullscreen login item if installed. Switching to Apple’s Dock or `zig-hidden` releases the endpoint first. If a presentation is active, exit it and let the animation finish before retrying.
+
+The persistent ZigDock bar steps aside while the frontmost app presents on the primary display and returns after the exit animation. Auto-hide still allows you to summon the bar deliberately. If the helper is unresponsive or you deleted the build, exit fullscreen in all apps first. Rebuild and retry `./scripts/fullscreen stop`, or unload the job with `launchctl bootout "gui/$(id -u)/local.zigdock.fullscreen"` and run `./scripts/fullscreen stop` to remove its login item before restoring Apple’s Dock.
+
+The separate `local.zigdock.fullscreen` helper answers `com.apple.dock.fullscreen` requests in your GUI session using private Sonoma interfaces. It gives AppKit a temporary, unmanaged overlay instead of treating your desktop as a writable fullscreen tile. The application renders its own window on the same desktop. Other windows can still appear over it. This is not native Spaces, Split View or Mission Control. Unsupported apps or macOS releases may refuse fullscreen. Use `zig-hidden` if you need Apple’s full implementation.
+
 ## Fullscreen video without Apple’s Dock
 
-The browser’s fullscreen button can flicker and return to the page when macOS can’t create a fullscreen Space. On **macOS 14+**, with the macOS 14+ SDK at build time, use **Control-Option-Command-F** instead. This works independently of virtual desktops.
+If the browser’s button flickers or returns to the page, the following viewer is independent of the experimental service. Apple’s fullscreen and Spaces services normally live in the same Dock process.
+
+To leave Apple’s Dock stopped on **macOS 14+**, with the macOS 14+ SDK at build time, use **Control-Option-Command-F** instead. This works independently of virtual desktops.
 
 1. Start playback in the browser. Press the shortcut or choose **Fullscreen Video…** from ZigDock’s settings.
 2. In the macOS sharing picker, select just the browser window. On the live preview, drag a rectangle around the video.
@@ -44,7 +76,7 @@ Right-click the menu bar icon and choose **Workspaces → Enable Workspaces**. A
 - **Control-Option-Shift-1…9** sends the focused window and leaves you on the current workspace. Two windows of the same app can live on different workspaces. New windows join the current one.
 - The launcher and Cmd-Tab remain global. Selecting an app prefers a window here, otherwise switches to its last-used window’s workspace. Hovering or cancelling does not switch.
 
-These aren’t native Spaces. ZigDock moves inactive standard windows to an outside screen corner and restores their positions, without changing their sizes or minimizing them into Apple’s Dock. A narrow sliver may remain visible. Dialogs and windows that do not support positioning can stay visible. This isn’t a privacy boundary.
+These aren’t native Spaces. ZigDock moves inactive standard windows to an outside screen corner and restores their positions without minimizing them into Apple’s Dock. Parking does not resize windows. A persistent bar fits them when they return. A narrow sliver may remain visible. Dialogs and windows that do not support positioning can stay visible. This isn’t a privacy boundary.
 
 **Gather Windows on 1**, disabling workspaces or an orderly quit restores the windows. A monitor layout change gathers them too. Only the on/off choice persists in `workspaces` beside `pins.json`; each session starts on 1. After a forced quit, re-enable workspaces and use **Recover Corner Windows…** to center stranded windows. Their original positions are lost. Restore Accessibility access before gathering if it was revoked.
 
@@ -71,19 +103,19 @@ Run these commands from the project directory as the logged-in GUI user, **witho
 
 | Command | Result |
 | --- | --- |
-| `./scripts/use-dock zig` | Memory-saving mode: start ZigDock at login, require its managed process to report a ready Cmd-Tab hook, then persistently disable and unload Apple’s Dock. Check that the Apple service and process are gone and that the **same** ZigDock PID is still ready. Fail rather than silently hiding Apple’s Dock. |
+| `./scripts/use-dock zig` | Start ZigDock at login, require its managed process to report a ready Cmd-Tab hook, then persistently disable and unload Apple’s Dock. Verify the **same** ZigDock PID is still ready. On compatible macOS 14 builds, install and verify the fullscreen companion at login. |
 | `./scripts/use-dock zig-hidden` | Run ZigDock at login; keep Apple’s service running but autohide its bar. The reveal delay defaults to 2 seconds; e.g. `./scripts/use-dock zig-hidden 5`. **This does not release Apple Dock memory.** |
 | `./scripts/use-dock apple` | Restore Apple’s service and any saved autohide settings first, then stop ZigDock and remove its login item. |
-| `./scripts/zig-dock enable` / `disable` / `status` | Start or stop ZigDock now and at login, or inspect its service and Cmd-Tab readiness. Does not change Apple’s Dock. |
+| `./scripts/zig-dock enable` / `disable` / `status` | Start the launcher alone, stop ZigDock and its installed fullscreen companion, or inspect both services and Cmd-Tab readiness. Does not change Apple’s Dock. |
 | `./scripts/apple-dock enable` / `disable` / `status` | Start, attempt to stop persistently, or inspect Apple’s Dock independently. Does not install or remove ZigDock. |
 
 **What stops:** Mission Control, native Spaces switching, Launchpad, hot corners and Apple’s app switcher are hosted by Apple’s Dock. Stopping that process removes its implementation of those features and can prevent native fullscreen. ZigDock’s workspaces and fullscreen video are separate alternatives, not a system Spaces service. The scripts leave Finder, WindowServer, other applications and their windows alone.
 
 Keep Terminal open for the first switch. If macOS protects `com.apple.Dock.agent`, it may refuse the disable or boot-out. Strict mode reports failure and attempts to restore the prior usable setup. If the replacement hook fails the second check, the script brings back an Apple Dock it just stopped before rolling back ZigDock. No `sudo`, SIP changes, system-file edits or kill loops. **If Apple’s Dock stays running, its process memory has not been freed.**
 
-**Recovery:** run `./scripts/use-dock apple` from Terminal. It works without rebuilding ZigDock. If Apple’s service is disabled and the scripts are unavailable, run `launchctl enable "gui/$(id -u)/com.apple.Dock.agent"` as that user and log out and back in. That restores service startup, not preferences left by `zig-hidden`: use the restore script for those.
+**Recovery:** exit fullscreen and run `./scripts/use-dock apple` from Terminal. If the helper can’t respond, follow the fullscreen recovery steps above. If the scripts are unavailable, move `~/Library/LaunchAgents/local.zigdock.fullscreen.plist` out of `LaunchAgents` if installed, run `launchctl enable "gui/$(id -u)/com.apple.Dock.agent"` as that user and log out and back in. That restores service startup, not preferences left by `zig-hidden`: use the restore script for those.
 
-The login plist is `~/Library/LaunchAgents/local.zigdock.agent.plist`; it points to the built bundle **in this project**. Keep the folder downloaded and available at login. Disable the agent before moving the folder or running `make clean`. `~/Library/Logs/ZigDock/agent.log` holds startup errors. Hidden mode saves the original `autohide` and `autohide-delay` values (including absent keys) under `~/Library/Application Support/local.zigdock.scripts/` and restarts Apple’s Dock to apply them; leave this directory in place until restored. No Apple Dock pin list is imported or modified.
+`~/Library/LaunchAgents/local.zigdock.agent.plist` and the fullscreen companion `local.zigdock.fullscreen.plist` point to the built bundle **in this project**. Keep the folder downloaded and available at login. Disable ZigDock before moving the folder, running `make clean` or upgrading macOS beyond Sonoma. `~/Library/Logs/ZigDock/agent.log` holds startup errors. Hidden mode saves the original `autohide` and `autohide-delay` values (including absent keys) under `~/Library/Application Support/local.zigdock.scripts/` and restarts Apple’s Dock to apply them; leave this directory in place until restored. No Apple Dock pin list is imported or modified.
 
 ## Saved pins and settings
 

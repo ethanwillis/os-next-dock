@@ -5,7 +5,7 @@
 #            override, starts the agent and verifies it keeps running. It then
 #            starts at every login. A failed start restores the previous agent state.
 #   disable  records a persistent disabled override, stops the agent and removes
-#            its plist, so it neither runs now nor at login. The Apple Dock is untouched.
+#            its plist and any fullscreen companion installed by use-dock zig.
 #   status   reports the bundle, login agent, override, service, Cmd-Tab switcher
 #            readiness and log location.
 set -u -o pipefail
@@ -25,8 +25,21 @@ usage() {
 	exit 2
 }
 
+fitting_status() {
+	local state
+	[ -n "$1" ] || { echo "not running"; return; }
+	state=$(notifyutil -g "user.uid.$ZD_UID.local.zigdock.fitting.$1" 2>/dev/null) || state=
+	case ${state##* } in
+	1) echo "off (auto-hide)" ;;
+	2) echo "needs Accessibility for this build; choose Allow Window Fitting… in Dock settings" ;;
+	3) echo "blocked by another ZigDock instance" ;;
+	4) echo "on (pid $1)" ;;
+	*) echo "not reported by pid $1" ;;
+	esac
+}
+
 status() {
-	local built=built agent pids
+	local built=built agent pids pid
 	[ -f "$ZD_EXE" ] && [ -x "$ZD_EXE" ] || built="not built"
 	case $(zd_plist_owner) in
 	absent) agent="$ZD_PLIST (absent)" ;;
@@ -40,14 +53,17 @@ status() {
 		;;
 	esac
 	pids=$(zd_pids_named zig-dock)
+	pid=$(zd_svc_pid "$ZD_LABEL")
 	echo "Zig Dock ($ZD_LABEL): $(zd_zig_state)"
 	echo "  bundle:           $ZD_BUNDLE ($built)"
 	echo "  login agent:      $agent"
 	echo "  launchd override: $(zd_override "$ZD_LABEL")"
 	echo "  launchd service:  $(zd_svc_desc "$ZD_LABEL")"
 	echo "  zig-dock processes: ${pids:-none}"
-	echo "  Cmd-Tab switcher: $(zd_switcher_desc "$(zd_svc_pid "$ZD_LABEL")")"
+	echo "  Cmd-Tab switcher: $(zd_switcher_desc "$pid")"
+	echo "  Window fitting:   $(fitting_status "$pid")"
 	echo "  log:              $ZD_LOG"
+	zd_fullscreen_status
 }
 
 [ $# -eq 1 ] || usage

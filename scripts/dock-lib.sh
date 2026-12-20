@@ -17,6 +17,7 @@
 # the login agent never sets ZIG_DOCK_DATA_DIR, so it writes the default location.
 
 ZD_LABEL=local.zigdock.agent
+ZD_FS_LABEL=local.zigdock.fullscreen
 ZD_BUNDLE_ID=local.zigdock.bar
 ZD_APPLE_LABEL=com.apple.Dock.agent
 ZD_APPLE_PLIST=/System/Library/LaunchAgents/com.apple.Dock.plist
@@ -48,6 +49,9 @@ zd_init() {
 	ZD_PLIST=$ZD_AGENTS_DIR/$ZD_LABEL.plist
 	ZD_PLIST_TMP=
 	ZD_STATE_DIR=${ZIGDOCK_STATE_DIR:-$HOME/Library/Application Support/local.zigdock.scripts}
+	ZD_FS_PLIST=$ZD_STATE_DIR/$ZD_FS_LABEL.plist
+	ZD_FS_AGENT=$ZD_AGENTS_DIR/$ZD_FS_LABEL.plist
+	ZD_FS_EXE=$ZD_BUNDLE/Contents/Helpers/zig-dock-fullscreen
 	ZD_SNAPSHOT=$ZD_STATE_DIR/apple-dock-hidden-prefs
 	ZD_LOCK=$ZD_STATE_DIR/lock
 	ZD_SWITCHER="$HOME/Library/Application Support/ZigDock/switcher.status"
@@ -423,6 +427,8 @@ zd_zig_disable() {
 		return 1
 	fi
 	zd_guard_zig_job || return 1
+	# Only the companion installed at login follows the launcher's lifecycle.
+	if zd_fullscreen_plist_ours "$ZD_FS_AGENT"; then zd_fullscreen_stop || return 1; fi
 	override=$(zd_override "$ZD_LABEL")
 	if [ "$owner" = absent ] && zd_unloaded "$ZD_LABEL" && [ "$override" = disabled ]; then
 		zd_say "Zig Dock already disabled: stopped, does not start at login"
@@ -522,6 +528,136 @@ zd_switcher_fix() {
 	zd_err "check $ZD_LOG and close other apps or previews that own Cmd-Tab / Cmd-Shift-Tab."
 	zd_err "If you need to override Apple's running switcher, you can allow $ZD_BUNDLE in System Settings > Privacy & Security > Accessibility."
 	zd_err "Restart with launchctl kickstart -k $ZD_DOMAIN/$ZD_LABEL (scripts/zig-dock enable if stopped), then check scripts/zig-dock status."
+}
+
+# ---- Fullscreen companion (use-dock zig) or session preview (fullscreen start)
+
+zd_fullscreen_plist_ours() {
+	[ -f "$1" ] && [ ! -L "$1" ] &&
+		[ "$(zd_plist_field "$1" Label)" = "$ZD_FS_LABEL" ] || return 1
+	case $(zd_plist_field "$1" ProgramArguments.0) in
+	/*/ZigDock.app/Contents/Helpers/zig-dock-fullscreen) return 0 ;;
+	*) return 1 ;;
+	esac
+}
+
+zd_guard_fullscreen() {
+	local info path program
+	info=$(launchctl print "$ZD_DOMAIN/$ZD_FS_LABEL" 2>/dev/null) || return 1
+	path=$(printf '%s\n' "$info" | sed -n $'s/^\tpath = //p')
+	program=$(printf '%s\n' "$info" | sed -n $'s/^\tprogram = //p')
+	if { [ "$path" != "$ZD_FS_PLIST" ] && [ "$path" != "$ZD_FS_AGENT" ]; } ||
+		! zd_fullscreen_plist_ours "$path" || [ "$program" != "$(zd_plist_field "$path" ProgramArguments.0)" ]; then
+		zd_err "$ZD_FS_LABEL is not our fullscreen service; refusing to change it"
+		return 1
+	fi
+	ZD_FS_LOADED=$path
+	ZD_FS_PROGRAM=$program
+}
+
+zd_fullscreen_status() {
+	local pid
+	if zd_unloaded "$ZD_FS_LABEL"; then
+		zd_say "Fullscreen: stopped"
+		return 0
+	fi
+	zd_guard_fullscreen || return 1
+	pid=$(zd_svc_pid "$ZD_FS_LABEL")
+	if [ -n "$pid" ] && [ -x "$ZD_FS_EXE" ] && "$ZD_FS_EXE" status "$pid"; then
+		if [ "$ZD_FS_LOADED" = "$ZD_FS_AGENT" ]; then
+			zd_say "Fullscreen starts at login: $ZD_FS_PROGRAM"
+		else
+			zd_say "Fullscreen enabled for this session only"
+		fi
+		return 0
+	fi
+	zd_err "Fullscreen: unavailable ($(zd_svc_desc "$ZD_FS_LABEL"))"
+	return 1
+}
+
+# The shared script lock covers handoff of the endpoint and both plists.
+zd_fullscreen_start() {
+	local plist=$ZD_FS_PLIST tmp exe out
+	if [ "$(zd_override "$ZD_APPLE_LABEL")" != disabled ] || ! zd_apple_stopped; then
+		zd_err "Apple's Dock must be disabled and unloaded first; no services changed"
+		return 1
+	fi
+	[ -x "$ZD_FS_EXE" ] || { zd_err "build ZigDock with make first"; return 1; }
+	if [ "$1" = login ] || zd_fullscreen_plist_ours "$ZD_FS_AGENT"; then plist=$ZD_FS_AGENT; fi
+	if [ -e "$plist" ] || [ -L "$plist" ]; then
+		zd_fullscreen_plist_ours "$plist" || { zd_err "refusing to replace $plist"; return 1; }
+	fi
+	if zd_loaded "$ZD_FS_LABEL"; then
+		zd_guard_fullscreen || return 1
+		if [ "$1" = session ] || { [ "$ZD_FS_LOADED" = "$plist" ] && [ "$ZD_FS_PROGRAM" = "$ZD_FS_EXE" ]; }; then
+			zd_fullscreen_status
+			return
+		fi
+		# Promoting a preview or switching checkouts must never strand a window.
+		zd_fullscreen_stop || return 1
+	fi
+	out=$(launchctl print "$ZD_DOMAIN" 2>/dev/null) || { zd_err "cannot inspect the GUI session"; return 1; }
+	case $out in *com.apple.dock.fullscreen*) zd_err "fullscreen endpoint is already registered"; return 1 ;; esac
+	case $ZD_FS_EXE in *[[:cntrl:]]*) zd_err "invalid bundle path"; return 1 ;; esac
+	zd_tmp
+	tmp=$ZD_TMP/$ZD_FS_LABEL.plist
+	exe=$(zd_xml_escape "$ZD_FS_EXE") || return 1
+	cat >"$tmp" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+	<key>Label</key><string>$ZD_FS_LABEL</string>
+	<key>AssociatedBundleIdentifiers</key><array><string>$ZD_BUNDLE_ID</string></array>
+	<key>ProgramArguments</key><array><string>$exe</string></array>
+	<key>LimitLoadToSessionType</key><string>Aqua</string>
+	<key>ProcessType</key><string>Interactive</string>
+	<key>MachServices</key><dict><key>com.apple.dock.fullscreen</key><true/></dict>
+	<key>RunAtLoad</key><true/>
+</dict></plist>
+EOF
+	[ "$(zd_plist_field "$tmp" ProgramArguments.0)" = "$ZD_FS_EXE" ] || { zd_err "invalid service plist"; return 1; }
+	mv -f -- "$tmp" "$plist" || return 1
+	if ! out=$(launchctl bootstrap "$ZD_DOMAIN" "$plist" 2>&1); then
+		zd_unloaded "$ZD_FS_LABEL" && rm -f -- "$plist"
+		zd_err "macOS refused fullscreen registration: $out"
+		return 1
+	fi
+	if ! zd_wait_for "$ZD_WAIT" zd_running "$ZD_FS_LABEL" || ! zd_apple_stopped || ! zd_fullscreen_status; then
+		zd_fullscreen_stop rollback || zd_err "could not unload $ZD_FS_LABEL; retry scripts/fullscreen stop"
+		zd_err "fullscreen startup failed; this service requires macOS 14 and a free endpoint"
+		return 1
+	fi
+}
+
+zd_fullscreen_stop() {
+	local pid out rc plist
+	if zd_loaded "$ZD_FS_LABEL"; then
+		zd_guard_fullscreen || return 1
+		pid=$(zd_svc_pid "$ZD_FS_LABEL")
+		if [ -n "$pid" ]; then
+			rc=1
+			if [ -x "$ZD_FS_EXE" ]; then
+				"$ZD_FS_EXE" drain "$pid"
+				rc=$?
+			fi
+			if [ "$rc" = 75 ]; then
+				zd_err "exit fullscreen windows and allow the exit animation to finish before stopping"
+				return 1
+			elif [ "$rc" != 0 ] && [ "${1:-}" != rollback ]; then
+				zd_err "cannot verify that fullscreen is idle; rebuild the helper or see README recovery"
+				return 1
+			fi
+		fi
+		out=$(launchctl bootout "$ZD_DOMAIN/$ZD_FS_LABEL" 2>&1)
+		if ! zd_wait_for "$ZD_WAIT" zd_unloaded "$ZD_FS_LABEL"; then
+			zd_err "could not stop $ZD_FS_LABEL: $out"
+			return 1
+		fi
+	fi
+	for plist in "$ZD_FS_AGENT" "$ZD_FS_PLIST"; do
+		if zd_fullscreen_plist_ours "$plist"; then rm -f -- "$plist" || return 1; fi
+	done
+	return 0
 }
 
 # ---- Apple Dock service -----------------------------------------------------
@@ -632,6 +768,8 @@ zd_apple_enable() {
 		zd_err "cannot verify the Apple Dock's login override; leaving both services alone"
 		return 1
 	fi
+	# Release the shared fullscreen endpoint before Apple tries to register it.
+	zd_fullscreen_stop || return 1
 	if [ "$override" != disabled ] && zd_running "$ZD_APPLE_LABEL"; then
 		zd_say "Apple Dock already enabled: running pid $(zd_svc_pid "$ZD_APPLE_LABEL")"
 		return 0

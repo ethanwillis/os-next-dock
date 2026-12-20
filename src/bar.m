@@ -306,6 +306,9 @@ static NSImage *ZDRenderIcon(NSString *path, CGFloat points, CGFloat scale) {
         [self.window setFrame:frame display:NO];
         [self.window invalidateShadow];
     }
+    // A presentation can temporarily hide a persistent panel. Its new edge
+    // still applies to ordinary windows when the presentation ends.
+    if (!_visibility.autoHides) zdDesktopBarChanged(false);
     [self updateToolTips];
     self.needsDisplay = YES;
 }
@@ -588,6 +591,17 @@ static NSImage *ZDRenderIcon(NSString *path, CGFloat points, CGFloat scale) {
         [self addItem:@"Remove from Dock" action:@selector(unpinFromMenu:) path:path to:menu];
     else
         [self addItem:@"Keep in Dock" action:@selector(pinFromMenu:) path:path to:menu];
+    if (running) {
+        // Hold the exact instance for this menu. A relaunch or a change in
+        // the preferred instance must never redirect a destructive action.
+        uintptr_t token = dock_preferred_token(path.fileSystemRepresentation);
+        if (token) {
+            [menu addItem:NSMenuItem.separatorItem];
+            NSMenuItem *quit = [menu addItemWithTitle:@"Force Quit…" action:@selector(forceQuitFromMenu:) keyEquivalent:@""];
+            quit.target = self;
+            quit.representedObject = (__bridge NSRunningApplication *)(void *)token;
+        }
+    }
     return menu;
 }
 
@@ -623,6 +637,22 @@ static NSImage *ZDRenderIcon(NSString *path, CGFloat points, CGFloat scale) {
     if (!path.length) return;
     [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[[NSURL fileURLWithPath:path]]];
     [_visibility dismiss];
+}
+
+- (void)forceQuitFromMenu:(NSMenuItem *)sender {
+    NSRunningApplication *app = sender.representedObject;
+    [_visibility dismiss];
+    if (app.terminated || app.activationPolicy != NSApplicationActivationPolicyRegular) return;
+
+    NSAlert *alert = [NSAlert new];
+    alert.messageText = [NSString stringWithFormat:@"Force Quit “%@”?", sender.menu.title];
+    alert.informativeText = @"You will lose any unsaved changes in this app.";
+    alert.icon = app.icon;
+    [alert addButtonWithTitle:@"Cancel"];
+    [alert addButtonWithTitle:@"Force Quit"].hasDestructiveAction = YES;
+    if ([alert runModal] != NSAlertSecondButtonReturn) return;
+    if (!app.terminated && app.activationPolicy == NSApplicationActivationPolicyRegular && ![app forceTerminate])
+        NSBeep();
 }
 
 - (void)pinFromMenu:(NSMenuItem *)sender {
@@ -875,7 +905,15 @@ bool dockBarPrepareDesktopChange(void) {
 bool dockBarAutoHides(void) { return gBar.visibility.autoHides; }
 bool dockBarIsVisible(void) { return gPanel.visible; }
 void dockBarToggleVisibility(void) { [gBar.visibility toggle]; }
-void dockBarSetAutoHide(bool enabled) { gBar.visibility.autoHides = enabled; }
+NSRect dockBarFrame(DockEdge *edge) {
+    *edge = gBar.dockEdge;
+    return gPanel.frame;
+}
+
+void dockBarSetAutoHide(bool enabled) {
+    gBar.visibility.autoHides = enabled;
+    zdDesktopBarChanged(!enabled);
+}
 void dockBarSettingsTracking(bool tracking) {
     gBar.settingsTracking = tracking;
     [gBar.visibility interactionChanged];

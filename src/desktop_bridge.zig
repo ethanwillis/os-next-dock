@@ -9,6 +9,7 @@ const Screen = Workspaces.Screen;
 /// Queue-only (`ax_windows.m`). Tokens are canonical retained AX elements.
 extern fn zd_ax_read(app: usize, window: usize, frame: *Rect) u32;
 extern fn zd_ax_place(window: usize, x: f64, y: f64) bool;
+extern fn zd_ax_resize(window: usize, width: f64, height: f64) bool;
 
 var workspaces: Workspaces = .{ .allocator = std.heap.c_allocator };
 
@@ -20,11 +21,23 @@ const Native = struct {
     pub fn place(_: Native, window: usize, x: f64, y: f64) bool {
         return zd_ax_place(window, x, y);
     }
+
+    pub fn resize(_: Native, window: usize, width: f64, height: f64) bool {
+        return zd_ax_resize(window, width, height);
+    }
 };
 
 fn screenSlice(screens: ?[*]const Screen, count: usize) []const Screen {
     const list = screens orelse return &.{};
     return list[0..count];
+}
+
+export fn zd_ws_bar(bar: ?*const Workspaces.Bar) void {
+    workspaces.setBar(if (bar) |layout| layout.* else null, Native{});
+}
+
+export fn zd_ws_fit(window: usize, frame: *const Rect) void {
+    workspaces.fitWindow(window, frame.*, Native{});
 }
 
 /// True when the window is managed afterwards.

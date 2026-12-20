@@ -12,9 +12,9 @@ static CFStringRef const ZDAppNotes[] = {
     kAXWindowCreatedNotification, kAXUIElementDestroyedNotification, kAXFocusedWindowChangedNotification,
     kAXWindowMiniaturizedNotification, kAXWindowDeminiaturizedNotification,
     kAXApplicationHiddenNotification, kAXApplicationShownNotification,
+    kAXWindowMovedNotification, kAXWindowResizedNotification,
 };
-enum { ZDNoteCount = sizeof ZDAppNotes / sizeof *ZDAppNotes };
-static const uint32_t ZDAllNotes = (1u << ZDNoteCount) - 1;
+enum { ZDNoteCount = sizeof ZDAppNotes / sizeof *ZDAppNotes, ZDBaseCount = ZDNoteCount - 2 };
 
 enum { ZDRole, ZDSubrole, ZDPosition, ZDSize, ZDMinimized, ZDModal, ZDFullScreen, ZDAttributeCount };
 
@@ -143,6 +143,8 @@ done:
     CFMutableSetRef windows; // canonical retained window elements (kCFTypeSetCallBacks)
     uint32_t settled;        // app-level notifications registered or permanently unsupported
     BOOL unsupported, hidden, retired, reconcilePending;
+    NSMutableSet *changedWindows;
+    dispatch_source_t geometryTimer;
 }
 @end
 
@@ -159,8 +161,9 @@ static BOOL live(ZDAXApp *record) {
         && record->app.activationPolicy == NSApplicationActivationPolicyRegular;
 }
 
-static BOOL needsRefresh(ZDAXApp *record) {
-    return !record->observer || record->settled != ZDAllNotes || record->unsupported;
+static BOOL needsRefresh(ZDAXApp *record, BOOL fitting) {
+    unsigned count = fitting ? ZDNoteCount : ZDBaseCount;
+    return !record->observer || record->settled != (1u << count) - 1 || record->unsupported;
 }
 
 // Queue-only; set by attach:, cleared by invalidate. zd_ax_* resolve through it.
@@ -174,7 +177,7 @@ static void axCallback(AXObserverRef observer, AXUIElementRef element, CFStringR
     NSMutableArray<ZDAXApp *> *_records;  // owns records
     CFMutableDictionaryRef _apps;    // instance address -> record, never dereferenced as a key
     CFMutableDictionaryRef _windows; // window address -> owning record, never dereferenced as a key
-    BOOL _invalid;
+    BOOL _invalid, _fitting;
 }
 
 - (instancetype)initWithQueue:(dispatch_queue_t)queue focus:(void (^)(NSRunningApplication *, uintptr_t))focus {
@@ -203,6 +206,15 @@ static void axCallback(AXObserverRef observer, AXUIElementRef element, CFStringR
 }
 
 #pragma mark Registration
+
+// Some toolkits post AXResized instead of AXWindowResized. Subscribe to
+// the generic event only on windows, never on every control in the app.
+- (void)watchWindow:(AXUIElementRef)window in:(ZDAXApp *)record {
+    if (!record->observer) return;
+    void *context = (__bridge void *)record;
+    AXObserverAddNotification(record->observer, window, kAXUIElementDestroyedNotification, context);
+    if (_fitting) AXObserverAddNotification(record->observer, window, kAXResizedNotification, context);
+}
 
 - (void)attach:(NSRunningApplication *)app {
     dispatch_assert_queue(_queue);
@@ -237,10 +249,11 @@ static void axCallback(AXObserverRef observer, AXUIElementRef element, CFStringR
             return;
         record->observer = observer;
         CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), kCFRunLoopCommonModes);
-        for (id window in [(__bridge NSSet *)record->windows allObjects])
-            AXObserverAddNotification(observer, (__bridge AXUIElementRef)window, kAXUIElementDestroyedNotification, refcon);
+        for (id window in (__bridge NSSet *)record->windows)
+            [self watchWindow:(__bridge AXUIElementRef)window in:record];
     }
-    for (unsigned i = 0; i < ZDNoteCount; i++) {
+    unsigned count = _fitting ? ZDNoteCount : ZDBaseCount;
+    for (unsigned i = 0; i < count; i++) {
         if (record->settled & (1u << i)) continue;
         AXError error = AXObserverAddNotification(record->observer, record->element, ZDAppNotes[i], refcon);
         if (error == kAXErrorSuccess || error == kAXErrorNotificationAlreadyRegistered) {
@@ -254,6 +267,29 @@ static void axCallback(AXObserverRef observer, AXUIElementRef element, CFStringR
     }
 }
 
+- (void)setBar:(ZDBarLayout)bar {
+    dispatch_assert_queue(_queue);
+    BOOL enabled = bar.strip.width > 0;
+    if (_fitting != enabled) {
+        _fitting = enabled;
+        for (ZDAXApp *record in _records) {
+            if (!live(record)) continue;
+            if (record->observer) for (id window in (__bridge NSSet *)record->windows) {
+                AXUIElementRef element = (__bridge AXUIElementRef)window;
+                if (enabled) AXObserverAddNotification(record->observer, element, kAXResizedNotification, (__bridge void *)record);
+                else AXObserverRemoveNotification(record->observer, element, kAXResizedNotification);
+            }
+            if (enabled) [self registerNotifications:record];
+            else for (unsigned i = ZDBaseCount; i < ZDNoteCount; i++) {
+                if (!(record->settled & (1u << i))) continue;
+                AXObserverRemoveNotification(record->observer, record->element, ZDAppNotes[i]);
+                record->settled &= ~(1u << i);
+            }
+        }
+    }
+    zd_ws_bar(enabled ? &bar : NULL);
+}
+
 - (void)detach:(NSRunningApplication *)app {
     dispatch_assert_queue(_queue);
     ZDAXApp *record = [self recordFor:app];
@@ -262,6 +298,7 @@ static void axCallback(AXObserverRef observer, AXUIElementRef element, CFStringR
 
 - (void)retire:(ZDAXApp *)record {
     record->retired = YES;
+    if (record->geometryTimer) dispatch_source_cancel(record->geometryTimer);
     NSArray *windows = [(__bridge NSSet *)record->windows allObjects];
     for (id window in windows) {
         zd_ws_forget((uintptr_t)(__bridge void *)window);
@@ -276,9 +313,10 @@ static void axCallback(AXObserverRef observer, AXUIElementRef element, CFStringR
                 break;
             }
         }
-        if (answered)
-            for (id window in windows)
-                AXObserverRemoveNotification(record->observer, (__bridge AXUIElementRef)window, kAXUIElementDestroyedNotification);
+        if (answered) for (id window in windows) {
+            AXObserverRemoveNotification(record->observer, (__bridge AXUIElementRef)window, kAXUIElementDestroyedNotification);
+            if (_fitting) AXObserverRemoveNotification(record->observer, (__bridge AXUIElementRef)window, kAXResizedNotification);
+        }
     }
     CFSetRemoveAllValues(record->windows);
     CFDictionaryRemoveValue(_apps, (__bridge const void *)record->app);
@@ -312,7 +350,8 @@ static void axCallback(AXObserverRef observer, AXUIElementRef element, CFStringR
     if (!live(record)) return 0;
     AXUIElementSetMessagingTimeout(element, ZDAXTimeout);
     bool minimized = false;
-    if (readWindow(element, record->hidden, NULL, &minimized) >= ZDAXGone) return 0;
+    ZDRect frame;
+    if (readWindow(element, record->hidden, &frame, &minimized) >= ZDAXGone) return 0;
     Boolean settable = false;
     if (AXUIElementIsAttributeSettable(element, kAXPositionAttribute, &settable) != kAXErrorSuccess || !settable)
         return 0;
@@ -324,8 +363,8 @@ static void axCallback(AXObserverRef observer, AXUIElementRef element, CFStringR
         CFSetRemoveValue(record->windows, element);
         return 0;
     }
-    if (record->observer)
-        AXObserverAddNotification(record->observer, element, kAXUIElementDestroyedNotification, (__bridge void *)record);
+    [self watchWindow:element in:record];
+    if (_fitting && !record->hidden && !minimized) zd_ws_fit(token, &frame);
     return token;
 }
 
@@ -333,6 +372,22 @@ static void axCallback(AXObserverRef observer, AXUIElementRef element, CFStringR
     zd_ws_forget((uintptr_t)window);
     CFDictionaryRemoveValue(_windows, window);
     CFSetRemoveValue(record->windows, window); // releases the canonical element last
+}
+
+// One batched frame read replaces the minimized-only query while fitting.
+- (BOOL)updateWindow:(AXUIElementRef)window in:(ZDAXApp *)record {
+    bool minimized;
+    ZDRect frame;
+    if (_fitting && !record->hidden) {
+        uint32_t state = readWindow(window, false, &frame, &minimized);
+        if (state >= ZDAXGone) return state != ZDAXGone;
+    } else {
+        AXError error = readBool(window, kAXMinimizedAttribute, &minimized);
+        if (error != kAXErrorSuccess) return error != kAXErrorInvalidUIElement;
+    }
+    zd_ws_observe((uintptr_t)(__bridge void *)record->app, (uintptr_t)window, record->hidden, minimized);
+    if (_fitting && !record->hidden && !minimized) zd_ws_fit((uintptr_t)window, &frame);
+    return YES;
 }
 
 // Full snapshot: admit new eligible windows, update availability of known ones
@@ -358,12 +413,7 @@ static void axCallback(AXObserverRef observer, AXUIElementRef element, CFStringR
             CFSetAddValue(present, element);
             continue;
         }
-        bool minimized;
-        error = readBool(known, kAXMinimizedAttribute, &minimized);
-        if (error == kAXErrorInvalidUIElement) continue; // listed but already gone
-        CFSetAddValue(present, element);
-        if (error == kAXErrorSuccess)
-            zd_ws_observe((uintptr_t)(__bridge void *)record->app, (uintptr_t)known, record->hidden, minimized);
+        if ([self updateWindow:known in:record]) CFSetAddValue(present, element);
     }
     CFRelease(list);
     // A hidden app or an ordered-out window can temporarily disappear from
@@ -398,7 +448,7 @@ static void axCallback(AXObserverRef observer, AXUIElementRef element, CFStringR
     dispatch_assert_queue(_queue);
     ZDAXApp *record = [self recordFor:app];
     if (_invalid || !live(record)) return;
-    if (needsRefresh(record)) [self registerNotifications:record];
+    if (needsRefresh(record, _fitting)) [self registerNotifications:record];
     [self reconcile:record];
 }
 
@@ -406,7 +456,7 @@ static void axCallback(AXObserverRef observer, AXUIElementRef element, CFStringR
     dispatch_assert_queue(_queue);
     if (_invalid) return;
     for (ZDAXApp *record in _records) {
-        if (!live(record) || !needsRefresh(record)) continue;
+        if (!live(record) || !needsRefresh(record, _fitting)) continue;
         [self registerNotifications:record];
         [self reconcile:record];
     }
@@ -441,12 +491,53 @@ static void axCallback(AXObserverRef observer, AXUIElementRef element, CFStringR
 
 #pragma mark Notifications
 
+// An animated zoom can emit dozens of intermediate sizes and overwrite
+// an AX write mid-transition. Fit the settled frames once, on the same
+// serial queue as edge changes, using the current bar rather than a snapshot.
+- (void)fitChangedWindows:(ZDAXApp *)record {
+    if (!record) return;
+    if (_fitting && live(record) && !record->hidden) {
+        for (id target in record->changedWindows) {
+            AXUIElementRef element = (__bridge AXUIElementRef)target;
+            AXUIElementRef known = (AXUIElementRef)CFSetGetValue(record->windows, element);
+            if (!known) [self admit:element into:record];
+            else if (![self updateWindow:known in:record]) [self forget:known from:record];
+        }
+    }
+    [record->changedWindows removeAllObjects];
+}
+
+- (void)scheduleFit:(AXUIElementRef)element in:(ZDAXApp *)record {
+    if (!_fitting || !live(record) || record->hidden) return;
+    if (CFEqual(element, record->element)) { [self scheduleReconcile:record]; return; }
+    if (!record->geometryTimer) {
+        record->changedWindows = [NSMutableSet new];
+        record->geometryTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, _queue);
+        __weak ZDAXApp *weakRecord = record;
+        __weak ZDAXRegistry *weakSelf = self;
+        dispatch_source_set_event_handler(record->geometryTimer, ^{
+            @autoreleasepool { [weakSelf fitChangedWindows:weakRecord]; }
+        });
+        dispatch_activate(record->geometryTimer);
+    }
+    [record->changedWindows addObject:(__bridge id)element];
+    dispatch_source_set_timer(record->geometryTimer, dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC),
+                              DISPATCH_TIME_FOREVER, 5 * NSEC_PER_MSEC);
+}
+
 - (void)notification:(NSString *)name element:(AXUIElementRef)element record:(ZDAXApp *)record {
     if (_invalid || record->retired) return;
     if ([name isEqualToString:(__bridge NSString *)kAXUIElementDestroyedNotification]) {
         // Equality only: the destroyed element must not be queried.
+        [record->changedWindows removeObject:(__bridge id)element];
         AXUIElementRef known = (AXUIElementRef)CFSetGetValue(record->windows, element);
         if (known) [self forget:known from:record];
+        return;
+    }
+    if ([name isEqualToString:(__bridge NSString *)kAXWindowMovedNotification] ||
+        [name isEqualToString:(__bridge NSString *)kAXWindowResizedNotification] ||
+        [name isEqualToString:(__bridge NSString *)kAXResizedNotification]) {
+        [self scheduleFit:element in:record];
         return;
     }
     if ([name isEqualToString:(__bridge NSString *)kAXFocusedWindowChangedNotification]) {
@@ -482,19 +573,35 @@ uint32_t zd_ax_read(uintptr_t app, uintptr_t window, ZDRect *frame) {
     return result;
 }
 
-bool zd_ax_place(uintptr_t window, double x, double y) {
+static bool writeWindow(uintptr_t window, CFStringRef attribute, AXValueType type, const void *data) {
     ZDAXRegistry *registry = gRegistry;
-    if (!registry || registry->_invalid || !isfinite(x) || !isfinite(y)) return false;
+    if (!registry || registry->_invalid) return false;
     dispatch_assert_queue(registry->_queue);
     ZDAXApp *record = [registry ownerOf:window];
     if (!record || record->app.terminated) return false;
-    CGPoint point = CGPointMake(x, y);
-    AXValueRef value = AXValueCreate(kAXValueCGPointType, &point);
+    AXUIElementRef element = (AXUIElementRef)window;
+    if (type == kAXValueCGSizeType) {
+        Boolean settable = false;
+        if (AXUIElementIsAttributeSettable(element, attribute, &settable) != kAXErrorSuccess || !settable)
+            return false;
+    }
+    AXValueRef value = AXValueCreate(type, data);
     if (!value) return false;
-    AXError error = AXUIElementSetAttributeValue((AXUIElementRef)window, kAXPositionAttribute, value);
+    AXError error = AXUIElementSetAttributeValue(element, attribute, value);
     CFRelease(value);
     if (error == kAXErrorInvalidUIElement) [registry scheduleReconcile:record];
     return error == kAXErrorSuccess;
+}
+
+bool zd_ax_place(uintptr_t window, double x, double y) {
+    CGPoint point = CGPointMake(x, y);
+    return isfinite(x) && isfinite(y) && writeWindow(window, kAXPositionAttribute, kAXValueCGPointType, &point);
+}
+
+bool zd_ax_resize(uintptr_t window, double width, double height) {
+    CGSize size = CGSizeMake(width, height);
+    return width > 0 && height > 0 && isfinite(width) && isfinite(height)
+        && writeWindow(window, kAXSizeAttribute, kAXValueCGSizeType, &size);
 }
 
 @end

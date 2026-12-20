@@ -2,12 +2,19 @@
 #import "ax_windows.h"
 #import "dock.h"
 #import <ApplicationServices/ApplicationServices.h>
+#include <notify.h>
+#include <unistd.h>
 
 // All AppKit and session state is main-only. The registry and the independent
 // Zig workspace model are confined to one serial queue. No AX IPC on the tap.
 static dispatch_queue_t desktopQueue;
 static ZDAXRegistry *windows; // desktopQueue only
-static NSData *layout;
+static NSData *layout; // workspaces only, retained until all parked windows return
+static ZDBarLayout bar; // zero strip when auto-hiding or not authorized
+static ZDFittingState fitting;
+static int fittingToken = NOTIFY_TOKEN_INVALID;
+static id accessObserver;
+static bool tracking; // either feature needs the shared AX registry
 static uint8_t current;
 static bool paused, restoring, needsRestore, navigating;
 static uint64_t navigation;
@@ -35,6 +42,88 @@ static NSData *screenLayout(void) {
 static size_t screenCount(NSData *screens) { return screens.length / sizeof(ZDScreen); }
 static uintptr_t token(id object) { return (uintptr_t)(__bridge void *)object; }
 
+static void focused(NSRunningApplication *app, uintptr_t window);
+
+static void releaseRegistry(void) {
+    [windows invalidate];
+    windows = nil;
+    zd_ws_deinit();
+}
+
+// Registration and teardown are ordered with bar changes and workspace
+// restoration. Neither feature owns a second observer or a second window list.
+static void syncRegistry(void) {
+    bool needed = layout || bar.strip.width > 0;
+    if (tracking == needed) return;
+    tracking = needed;
+    if (!needed) {
+        dispatch_async(desktopQueue, ^{ @autoreleasepool { releaseRegistry(); } });
+        return;
+    }
+    if (!desktopQueue) desktopQueue = dispatch_queue_create("local.zigdock.desktops", DISPATCH_QUEUE_SERIAL);
+    ZDBarLayout initial = bar;
+    dispatch_async(desktopQueue, ^{
+        windows = [[ZDAXRegistry alloc] initWithQueue:desktopQueue focus:^(NSRunningApplication *app, uintptr_t window) {
+            focused(app, window);
+        }];
+        if (initial.strip.width > 0) [windows setBar:initial];
+    });
+    dockReplayDesktopApps();
+}
+
+static bool anotherInstance(void) {
+    return [NSRunningApplication runningApplicationsWithBundleIdentifier:NSBundle.mainBundle.bundleIdentifier].count > 1;
+}
+
+ZDFittingState zdDesktopFitting(void) { return fitting; }
+
+// A rebuilt ad-hoc app can be listed in Settings but fail the saved code
+// requirement. The system's first-use prompt alone won't repair that entry.
+static void offerFittingAccess(void) {
+    NSAlert *alert = [NSAlert new];
+    alert.messageText = @"Let ZigDock move and resize windows?";
+    alert.informativeText = @"Without Accessibility access, windows can extend behind the Dock. In Accessibility, enable ZigDock. If it’s already listed, remove the old entry, then drag the selected ZigDock.app from Finder into the list and enable it.";
+    [alert addButtonWithTitle:@"Open Accessibility"];
+    [alert addButtonWithTitle:@"Not Now"];
+    if ([alert runModal] != NSAlertFirstButtonReturn) return;
+    NSWorkspace *workspace = NSWorkspace.sharedWorkspace;
+    [workspace activateFileViewerSelectingURLs:@[NSBundle.mainBundle.bundleURL]];
+    [workspace openURL:[NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"]];
+}
+
+void zdDesktopBarChanged(bool prompt) {
+    if (paused || shutdownReply) return;
+    ZDBarLayout next = {0};
+    ZDFittingState state = ZDFitAutoHide;
+    if (!dockBarAutoHides()) {
+        NSScreen *screen = NSScreen.screens.firstObject;
+        if (!screen) return;
+        if (!AXIsProcessTrusted()) state = ZDFitNeedsAccess;
+        else if (!tracking && anotherInstance()) state = ZDFitAnotherInstance;
+        else {
+            state = ZDFitEnabled;
+            CGFloat top = NSMaxY(screen.frame);
+            next.strip = axRect(dockBarFrame(&next.edge), top);
+            next.usable = axRect(screen.visibleFrame, top);
+        }
+    }
+    if (state != fitting) {
+        fitting = state;
+        if (fittingToken != NOTIFY_TOKEN_INVALID) notify_set_state(fittingToken, state);
+        if (state == ZDFitNeedsAccess) NSLog(@"ZigDock: window fitting needs Accessibility for this build. Choose Allow Window Fitting… in Dock settings.");
+    }
+    if (prompt && state == ZDFitNeedsAccess) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!shutdownReply && !dockBarAutoHides() && !AXIsProcessTrusted()) offerFittingAccess();
+        });
+    }
+    if (bar.edge == next.edge && !memcmp(&bar.strip, &next.strip, sizeof(ZDRect)) &&
+        !memcmp(&bar.usable, &next.usable, sizeof(ZDRect))) return;
+    bar = next;
+    if (tracking) dispatch_async(desktopQueue, ^{ @autoreleasepool { [windows setBar:next]; } });
+    syncRegistry();
+}
+
 static void explain(NSString *message) {
     NSAlert *alert = [NSAlert new];
     alert.messageText = @"ZigDock Workspaces";
@@ -58,6 +147,7 @@ static void requireRecovery(void) {
 
 void zdDesktopCheckAccess(void) {
     if (current && !needsRestore && !AXIsProcessTrusted()) requireRecovery();
+    if (!dockBarAutoHides()) zdDesktopBarChanged(false);
 }
 
 // AppKit can be running its termination modal loop while the queue drains.
@@ -72,21 +162,19 @@ static void gather(bool recoverCorners) {
     restoring = true;
     NSData *screens = layout;
     bool quitting = shutdownReply != nil;
+    bool releaseBar = quitting && bar.strip.width > 0;
     bool disable = !current || quitting;
     dispatch_async(desktopQueue, ^{ @autoreleasepool {
         uint32_t result = 0;
-        if (windows) {
+        if (releaseBar) [windows setBar:(ZDBarLayout){0}];
+        if (windows && screens) {
             if (!AXIsProcessTrusted()) result = 2;
             else if (recoverCorners) {
                 [windows refreshUnsupported];
                 result = zd_ws_recover(screens.bytes, screenCount(screens));
             } else result = zd_ws_change(0, 0, screens.bytes, screenCount(screens));
         }
-        if (quitting || (disable && !result)) {
-            [windows invalidate];
-            windows = nil;
-            zd_ws_deinit();
-        }
+        if (quitting) releaseRegistry();
         completeRestore(^{
             restoring = false;
             if (quitting) {
@@ -97,8 +185,10 @@ static void gather(bool recoverCorners) {
             if (shutdownReply) { gather(false); return; }
             if (result) { requireRecovery(); return; }
             needsRestore = false;
-            if (disable) layout = nil;
-            else current = 1;
+            if (disable) {
+                layout = nil;
+                syncRegistry();
+            } else current = 1;
             zdDesktopKeys(!disable && !paused, zdVideoAvailable() && !paused);
         });
     }});
@@ -220,7 +310,12 @@ static void focused(NSRunningApplication *app, uintptr_t window) {
 }
 
 void zdDesktopActivated(NSRunningApplication *app) {
-    if (!current || needsRestore || zdDesktopBusy()) return;
+    if (needsRestore || zdDesktopBusy()) return;
+    if (!tracking) {
+        // Permission may have been granted in System Settings since launch.
+        if (!dockBarAutoHides()) zdDesktopBarChanged(false);
+        return;
+    }
     dispatch_async(desktopQueue, ^{ @autoreleasepool {
         if (app.active && !app.terminated) {
             [windows refresh:app];
@@ -230,14 +325,14 @@ void zdDesktopActivated(NSRunningApplication *app) {
 }
 
 void zdDesktopApp(NSRunningApplication *app, bool present) {
-    if (!layout || shutdownReply || (present && !current)) return;
+    if (!tracking || shutdownReply) return;
     NSData *screens = layout;
     dispatch_async(desktopQueue, ^{ @autoreleasepool {
         if (!windows) return;
         if (present) {
             if (!app.terminated && app.activationPolicy == NSApplicationActivationPolicyRegular) [windows attach:app];
         } else {
-            if (!app.terminated && (!AXIsProcessTrusted() ||
+            if (screens && !app.terminated && (!AXIsProcessTrusted() ||
                 zd_ws_restore_app(token(app), screens.bytes, screenCount(screens)))) {
                 dispatch_async(dispatch_get_main_queue(), ^{ requireRecovery(); });
                 return;
@@ -283,7 +378,7 @@ static void enableDesktops(bool interactive) {
         }
         return;
     }
-    if ([NSRunningApplication runningApplicationsWithBundleIdentifier:NSBundle.mainBundle.bundleIdentifier].count > 1) {
+    if (anotherInstance()) {
         if (interactive) explain(@"Close the other ZigDock before enabling workspaces.");
         return;
     }
@@ -291,13 +386,7 @@ static void enableDesktops(bool interactive) {
     if (!snapshot.length || (interactive && !dock_workspaces_save(true))) { NSBeep(); return; }
     layout = snapshot;
     current = 1;
-    if (!desktopQueue) desktopQueue = dispatch_queue_create("local.zigdock.desktops", DISPATCH_QUEUE_SERIAL);
-    dispatch_async(desktopQueue, ^{
-        windows = [[ZDAXRegistry alloc] initWithQueue:desktopQueue focus:^(NSRunningApplication *app, uintptr_t window) {
-            focused(app, window);
-        }];
-    });
-    dockReplayDesktopApps();
+    syncRegistry();
     zdDesktopKeys(true, zdVideoAvailable());
 }
 
@@ -311,14 +400,28 @@ void zdDesktopToggle(void) {
 }
 
 void zdDesktopsStart(void) {
+    // Cmd-Tab can work without AX. Report this process's actual fitting
+    // state, not that of a Terminal preview or a previous build.
+    NSString *key = [NSString stringWithFormat:@"user.uid.%u.local.zigdock.fitting.%d", getuid(), getpid()];
+    if (notify_register_check(key.UTF8String, &fittingToken) == NOTIFY_STATUS_OK && fitting)
+        notify_set_state(fittingToken, fitting);
+    // Access can be granted while Settings remains frontmost. A notification
+    // is only a hint; always re-check trust in this process before attaching.
+    accessObserver = [NSDistributedNotificationCenter.defaultCenter addObserverForName:@"com.apple.accessibility.api"
+        object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
+            zdDesktopCheckAccess();
+        }];
+    zdDesktopBarChanged(false);
     if (dock_workspaces_load()) enableDesktops(false);
     if (!current) zdDesktopKeys(false, zdVideoAvailable());
 }
 
 void zdDesktopsStop(void (^done)(void)) {
     shutdownReply = done;
+    if (accessObserver) [NSDistributedNotificationCenter.defaultCenter removeObserver:accessObserver];
+    if (fittingToken != NOTIFY_TOKEN_INVALID) notify_cancel(fittingToken);
     zdDesktopKeys(false, false);
     zdVideoStop();
-    if (!layout) completeRestore(done);
+    if (!desktopQueue) completeRestore(done);
     else if (!restoring) gather(false);
 }

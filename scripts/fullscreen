@@ -1,0 +1,27 @@
+#!/bin/bash
+# Start a standalone preview, inspect either mode, or remove the fullscreen service.
+set -u -o pipefail
+
+zd_src=$0
+while [ -L "$zd_src" ]; do
+	zd_dir=$(cd -P -- "$(dirname -- "$zd_src")" && pwd -P) || exit 1
+	zd_src=$(readlink -- "$zd_src") || exit 1
+	case $zd_src in /*) ;; *) zd_src=$zd_dir/$zd_src ;; esac
+done
+zd_dir=$(cd -P -- "$(dirname -- "$zd_src")" && pwd -P) || exit 1
+. "$zd_dir/dock-lib.sh" || exit 1
+zd_init fullscreen "$zd_dir"
+
+[ $# -eq 1 ] || { echo 'usage: fullscreen start|stop|status' >&2; exit 2; }
+case $1 in
+start)
+	zd_require_gui
+	zd_lock
+	[ -x "$ZD_FS_EXE" ] || zd_die "build ZigDock with make first"
+	"$ZD_FS_EXE" supported || zd_die "the fullscreen service requires macOS 14 with compatible window services"
+	zd_fullscreen_start session
+	;;
+stop) zd_require_gui; zd_lock; zd_fullscreen_stop && zd_say 'Fullscreen: stopped' ;;
+status) zd_require_gui; zd_fullscreen_status ;;
+*) echo 'usage: fullscreen start|stop|status' >&2; exit 2 ;;
+esac
