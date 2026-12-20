@@ -132,15 +132,6 @@ use_zig_hidden() {
 	zd_say "scripts/use-dock apple restores the original Apple Dock preferences"
 }
 
-use_apple() {
-	zd_apple_enable || fail "the Apple Dock is not usable yet, so Zig Dock was left as it is"
-	if zd_hidden_active; then
-		zd_snapshot_restore reload || fail "could not restore and reload Apple Dock preferences; Zig Dock was left as it is"
-	fi
-	zd_zig_disable || fail "the Apple Dock is back, but Zig Dock could not be fully disabled"
-	zd_say "the Apple Dock is the dock; Zig Dock is disabled"
-}
-
 [ $# -ge 1 ] || usage
 mode=$1
 shift
@@ -163,5 +154,5 @@ zd_zig_enabled && zig_was_enabled=1
 case $mode in
 zig) use_zig ;;
 zig-hidden) use_zig_hidden "$delay" ;;
-apple) use_apple ;;
+apple) zd_restore_apple || fail "could not finish switching to the Apple Dock" ;;
 esac

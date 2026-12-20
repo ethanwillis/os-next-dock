@@ -1,0 +1,268 @@
+#!/bin/bash
+# release VERSION
+#   Builds dist/OS-Next-Dock-VERSION.dmg and dist/OS-Next-Dock-VERSION.dmg.sha256
+#   (VERSION is X.Y.Z). Sources are copied clean (tracked and unignored files in a
+#   git checkout, otherwise the tree minus build output) into a private temporary
+#   directory; arm64 and x86_64 are built there by separate `make ARCH=…` runs, merged
+#   with lipo, re-signed inside-out, imaged, verified and mount-tested. The checkout's
+#   build/ is never touched, so a running ZigDock keeps its bundle.
+#   The image root holds only "Install OS Next Dock.app"; its Contents/Helpers/ZigDock.app
+#   carries the bar, its helpers and the install and recovery scripts.
+#   SIGN_IDENTITY   codesign identity; default "-" (ad hoc). Anything else is treated
+#                   as Developer ID: hardened runtime and secure timestamps.
+#   NOTARY_PROFILE  notarytool keychain profile; notarizes and staples the installer
+#                   app and the disk image. Needs a Developer ID SIGN_IDENTITY.
+#   ZIG             passed through to make.
+set -euo pipefail
+
+usage() {
+	echo "usage: scripts/release VERSION   (X.Y.Z, e.g. 1.2.0)" >&2
+	exit 2
+}
+die() {
+	echo "release: $*" >&2
+	exit 1
+}
+
+[ $# -eq 1 ] || usage
+version=$1
+[[ $version =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || usage
+identity=${SIGN_IDENTITY:--}
+notary=${NOTARY_PROFILE:-}
+[ -z "$notary" ] || [ "$identity" != - ] || die "NOTARY_PROFILE needs a Developer ID SIGN_IDENTITY"
+[ "$(uname -s)" = Darwin ] || die "macOS required"
+
+root=$(cd -P -- "$(dirname -- "$0")/.." && pwd -P)
+name=OS-Next-Dock-$version.dmg
+wizard="Install OS Next Dock.app"
+scripts=(apple-dock dock-lib.sh fullscreen install-dock use-dock zig-dock)
+archs=(arm64 x86_64)
+
+work=$(mktemp -d "${TMPDIR:-/tmp}/os-next-dock-release.XXXXXX")
+work=$(cd -P -- "$work" && pwd -P)
+mnt=$work/mnt
+mounted=0
+partial=()
+cleanup() {
+	[ "$mounted" = 0 ] || hdiutil detach -quiet -force "$mnt" || true
+	[ ${#partial[@]} -eq 0 ] || rm -f "${partial[@]}"
+	rm -rf "$work"
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM HUP
+
+copy() { ditto --norsrc --noextattr --noacl "$1" "$2"; }
+plist() { # plist FILE KEY VALUE…
+	local f=$1
+	shift
+	while [ $# -gt 1 ]; do
+		plutil -replace "$1" -string "$2" "$f"
+		shift 2
+	done
+	plutil -lint -s "$f"
+}
+plist_value() { plutil -extract "$2" raw -o - "$1"; }
+is_macho() { lipo -archs "$1" >/dev/null 2>&1; }
+
+# Every Mach-O ships both slices and runs on macOS 14.
+check_macho() {
+	local f=$1 a minos
+	[ "$(lipo -archs "$f" | tr ' ' '\n' | LC_ALL=C sort | xargs)" = "arm64 x86_64" ] ||
+		die "${f#"$work"/}: needs arm64 and x86_64, has $(lipo -archs "$f")"
+	for a in "${archs[@]}"; do
+		minos=$(xcrun vtool -arch "$a" -show-build "$f" | awk '$1 == "minos" { print $2; exit }')
+		case $minos in 1[0-3].* | 14.0 | 14.0.0) ;; *) die "${f#"$work"/} ($a): minimum macOS ${minos:-unknown}, need 14.0" ;; esac
+	done
+}
+
+sign() {
+	if [ "$identity" = - ]; then
+		codesign --force --sign - --timestamp=none "$1"
+	else
+		codesign --force --sign "$identity" --options runtime --timestamp "$1"
+	fi
+}
+# Inside-out: loose helper executables and nested apps before their container.
+sign_bundle() {
+	local h
+	for h in "$1/Contents/Helpers"/*; do
+		case $h in
+		*.app) sign_bundle "$h" ;;
+		*) if is_macho "$h"; then sign "$h"; fi ;;
+		esac
+	done
+	sign "$1"
+}
+
+notarize() {
+	xcrun notarytool submit "$1" --keychain-profile "$notary" --wait --output-format json >"$work/notary.json"
+	[ "$(plist_value "$work/notary.json" status)" = Accepted ] || die "notarization of ${1##*/} was not accepted: $(cat "$work/notary.json")"
+}
+
+# fails when any file under DIR matches one of the grep patterns
+no_match() {
+	local dir=$1 hits status
+	shift
+	hits=$(LC_ALL=C grep -r -a -l "$@" -- "$dir") && status=0 || status=$?
+	[ "$status" = 1 ] || die "private or local content in: ${hits:-$dir (grep failed)}"
+}
+
+verify_app() {
+	local app=$1 pay=$1/Contents/Helpers/ZigDock.app p f found paths=()
+	codesign --verify --strict --deep "$app"
+	for p in "$pay/Contents/Helpers/ZigDockVideo.app" "$pay"; do codesign --verify --strict "$p"; done
+	[ "$(plist_value "$app/Contents/Info.plist" CFBundleIdentifier)" = local.zigdock.installer ] || die "installer bundle identifier"
+	for p in "$app" "$pay" "$pay/Contents/Helpers/ZigDockVideo.app"; do
+		for f in CFBundleShortVersionString CFBundleVersion; do
+			[ "$(plist_value "$p/Contents/Info.plist" "$f")" = "$version" ] || die "${p##*/}: $f is not $version"
+		done
+	done
+	for f in "$pay/Contents/MacOS/zig-dock" "$pay/Contents/Helpers/zig-dock-fullscreen" \
+		"$pay/Contents/Helpers/ZigDockVideo.app/Contents/MacOS/zig-dock-video" \
+		"$app/Contents/MacOS/$(plist_value "$app/Contents/Info.plist" CFBundleExecutable)"; do
+		[ -x "$f" ] || die "missing ${f#"$app"/}"
+	done
+	while IFS= read -r -d '' f; do
+		if is_macho "$f"; then check_macho "$f"; fi
+	done < <(find "$app" -type f ! -path '*/_CodeSignature/*' -print0)
+	found=$(cd "$pay/Contents/Resources/scripts" && ls -A | xargs)
+	[ "$found" = "${scripts[*]}" ] || die "payload scripts are '$found', expected '${scripts[*]}'"
+	for f in "${scripts[@]}"; do
+		[ "$f" = dock-lib.sh ] || [ -x "$pay/Contents/Resources/scripts/$f" ] || die "scripts/$f is not executable"
+	done
+	for p in "$root" "$work" "${work#/private}" "${TMPDIR:-}" "${HOME:-}/"; do
+		p=${p%/}
+		[ ${#p} -le 1 ] || paths+=(-e "$p")
+	done
+	no_match "$app" -F "${paths[@]}"
+	no_match "$app" -E -e 'gh[opsur]_[A-Za-z0-9]{36}' -e 'github_pat_[A-Za-z0-9_]{20,}' -e '-----BEGIN [A-Z ]*PRIVATE KEY-----'
+	if [ -n "$notary" ]; then
+		xcrun stapler validate "$app"
+		spctl --assess --type execute "$app"
+	fi
+}
+
+# Clean source copy: no build output, caches or Finder metadata.
+src=$work/src
+mkdir "$src"
+(
+	cd "$root"
+	if [ "$(git rev-parse --show-toplevel 2>/dev/null)" = "$root" ]; then
+		git ls-files -z --cached --others --exclude-standard
+	else
+		find . \( -path ./.git -o -path ./build -o -path ./dist -o -path ./.zig-cache -o -path ./zig-out \) -prune -o \( -type f -o -type l \) -print0
+	fi | while IFS= read -r -d '' f; do
+		case /${f#./} in /build/* | /dist/* | /.zig-cache/* | /zig-out/* | */.DS_Store) continue ;; esac
+		if [ -e "$f" ] || [ -L "$f" ]; then printf '%s\0' "$f"; fi
+	done
+) | /usr/bin/tar -c -f - -C "$root" --no-mac-metadata --null -T - | /usr/bin/tar -x -f - -C "$src"
+for f in "${scripts[@]/#/scripts/}" installer/Info.plist; do [ -f "$src/$f" ] || die "missing $f"; done
+swift_sources=()
+while IFS= read -r -d '' f; do swift_sources+=("${f#"$src"/}"); done < <(find "$src/installer" -maxdepth 1 -name '*.swift' -type f -print0)
+[ ${#swift_sources[@]} -gt 0 ] || die "missing installer/*.swift"
+
+# One clean tree per architecture; ad hoc here, the merged bundle is re-signed below.
+for a in "${archs[@]}"; do
+	echo "release: building $a" >&2
+	copy "$src" "$work/build-$a"
+	make -C "$work/build-$a" ARCH="$a" SIGN_IDENTITY=- all
+done
+
+pay=$work/ZigDock.app
+other=$work/build-x86_64/build/ZigDock.app
+copy "$work/build-arm64/build/ZigDock.app" "$pay"
+layout() { (cd "$1" && find . ! -path '*/_CodeSignature*' | LC_ALL=C sort); }
+[ "$(layout "$pay")" = "$(layout "$other")" ] || die "arm64 and x86_64 bundles differ in layout"
+[ -d "$pay/Contents/Helpers/ZigDockVideo.app" ] || die "ZigDockVideo.app missing; the macOS SDK lacks SCContentSharingPicker"
+find "$pay" -type f ! -path '*/_CodeSignature/*' -print0 >"$work/payload-files"
+while IFS= read -r -d '' f; do
+	rel=${f#"$pay"/}
+	if is_macho "$f"; then
+		[ "$(lipo -archs "$f")" = arm64 ] && [ "$(lipo -archs "$other/$rel")" = x86_64 ] ||
+			die "$rel: expected thin arm64 and x86_64 builds"
+		lipo -create "$f" "$other/$rel" -output "$f.universal"
+		chmod 755 "$f.universal"
+		mv -f "$f.universal" "$f"
+	else
+		cmp -s "$f" "$other/$rel" || die "$rel differs between architectures"
+	fi
+done <"$work/payload-files"
+find "$pay" -name _CodeSignature -type d -prune -exec rm -rf {} +
+
+res=$pay/Contents/Resources
+mkdir -p "$res/scripts"
+for f in "${scripts[@]}"; do
+	mode=755
+	[ "$f" != dock-lib.sh ] || mode=644
+	install -m "$mode" "$src/scripts/$f" "$res/scripts/$f"
+done
+plist "$pay/Contents/Info.plist" CFBundleShortVersionString "$version" CFBundleVersion "$version" LSMinimumSystemVersion 14.0
+plist "$pay/Contents/Helpers/ZigDockVideo.app/Contents/Info.plist" CFBundleShortVersionString "$version" CFBundleVersion "$version"
+
+# Installer wizard: one Swift build per architecture, from relative paths.
+app=$work/stage/$wizard
+contents=$app/Contents
+exe=$(plist_value "$src/installer/Info.plist" CFBundleExecutable)
+mkdir -p "$contents/MacOS" "$contents/Resources" "$contents/Helpers"
+install -m 644 "$src/installer/Info.plist" "$contents/Info.plist"
+plist "$contents/Info.plist" CFBundleShortVersionString "$version" CFBundleVersion "$version"
+for a in "${archs[@]}"; do
+	(cd "$src" && xcrun --sdk macosx swiftc -swift-version 5 -parse-as-library -O \
+		-target "$a-apple-macos14.0" "${swift_sources[@]}" -o "$work/wizard-$a")
+done
+lipo -create "$work/wizard-arm64" "$work/wizard-x86_64" -output "$contents/MacOS/$exe"
+chmod 755 "$contents/MacOS/$exe"
+
+if [ -f "$src/installer/icon/generate.swift" ]; then
+	(cd "$src" && swift installer/icon/generate.swift "$src/installer/AppIcon.icns")
+	[ -s "$src/installer/AppIcon.icns" ] || die "icon generator wrote no installer/AppIcon.icns"
+	for p in "$pay" "$app"; do
+		install -m 644 "$src/installer/AppIcon.icns" "$p/Contents/Resources/AppIcon.icns"
+		plist "$p/Contents/Info.plist" CFBundleIconFile AppIcon
+	done
+fi
+
+copy "$pay" "$contents/Helpers/ZigDock.app"
+sign_bundle "$app"
+codesign --verify --strict --deep "$app"
+if [ -n "$notary" ]; then
+	ditto -c -k --keepParent "$app" "$work/notarize.zip"
+	notarize "$work/notarize.zip"
+	xcrun stapler staple "$app"
+fi
+
+dmg=$work/$name
+hdiutil create -quiet -volname "OS Next Dock $version" -srcfolder "$work/stage" \
+	-fs HFS+ -format UDZO -imagekey zlib-level=9 "$dmg"
+if [ "$identity" != - ]; then
+	codesign --force --sign "$identity" --timestamp "$dmg"
+	codesign --verify --strict "$dmg"
+fi
+if [ -n "$notary" ]; then
+	notarize "$dmg"
+	xcrun stapler staple "$dmg"
+	xcrun stapler validate "$dmg"
+	spctl --assess --type open --context context:primary-signature "$dmg"
+fi
+hdiutil verify -quiet "$dmg"
+[ "$(hdiutil imageinfo -format "$dmg")" = UDZO ] || die "disk image is not compressed"
+
+mkdir "$mnt"
+hdiutil attach -quiet -readonly -nobrowse -noautoopen -mountpoint "$mnt" "$dmg"
+mounted=1
+[ "$(cd "$mnt" && ls -A)" = "$wizard" ] || die "disk image root must hold only $wizard: $(cd "$mnt" && ls -A | xargs)"
+verify_app "$mnt/$wizard"
+hdiutil detach -quiet "$mnt"
+mounted=0
+
+# Same-volume temporaries, then rename, so readers never see a partial file.
+mkdir -p "$root/dist"
+tmp=$root/dist/.$name.$$
+partial=("$tmp" "$tmp.sha256")
+cp "$dmg" "$tmp"
+printf '%s  %s\n' "$(shasum -a 256 "$tmp" | cut -d ' ' -f 1)" "$name" >"$tmp.sha256"
+mv -f "$tmp" "$root/dist/$name"
+mv -f "$tmp.sha256" "$root/dist/$name.sha256"
+partial=()
+echo "dist/$name"
+echo "dist/$name.sha256"

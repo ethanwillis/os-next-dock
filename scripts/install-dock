@@ -1,0 +1,85 @@
+#!/bin/bash
+# Phase one of the setup assistant. Do not point a login job at the disk image.
+# Phase two calls use-dock from the verified copy inside ~/Applications.
+set -u -o pipefail
+umask 077
+here=$(cd -P -- "$(dirname -- "$0")" && pwd -P) || exit 1
+. "$here/dock-lib.sh" || exit 1
+zd_init install-dock "$here"
+[ "$#" = 1 ] && [ -d "$1" ] || zd_die 'Run Install OS Next Dock from the disk image.'
+imports=$1
+apps=$HOME/Applications
+dest=$apps/ZigDock.app
+store=$HOME/Library/Application\ Support/ZigDock
+[ "$here" = "$ZD_BUNDLE/Contents/Resources/scripts" ] && [ "$ZD_BUNDLE" != "$dest" ] ||
+	zd_die 'Run Install OS Next Dock from the disk image.'
+
+is_dock() {
+	[ ! -L "$1" ] && [ -x "$1/Contents/MacOS/zig-dock" ] &&
+		[ "$(zd_plist_field "$1/Contents/Info.plist" CFBundleIdentifier)" = "$ZD_BUNDLE_ID" ] &&
+		[ "$(zd_plist_field "$1/Contents/Info.plist" CFBundleExecutable)" = zig-dock ]
+}
+no_launcher() { [ -z "$(zd_pids_named zig-dock)" ]; }
+
+zd_require_gui
+zd_lock
+[ ! -L "$apps" ] && [ ! -L "$store" ] || zd_die 'Applications and ZigDock settings must not be symbolic links.'
+if [ -e "$dest" ] || [ -L "$dest" ]; then
+	is_dock "$dest" || zd_die 'Another item already occupies ~/Applications/ZigDock.app. Move it aside first.'
+fi
+owner=$(zd_plist_owner)
+[ "$owner" != foreign ] && zd_guard_zig_job || zd_die 'A different program owns the login item.'
+managed=$(zd_svc_pid "$ZD_LABEL")
+for pid in $(zd_pids_named zig-dock); do
+	[ "$pid" = "$managed" ] || zd_die 'Quit any ZigDock previews and try again.'
+done
+
+mkdir -p -- "$apps" || zd_die 'Cannot create ~/Applications.'
+stage=$(mktemp -d "$apps/.zigdock.XXXXXXXX") || zd_die 'Cannot stage the app in ~/Applications.'
+settings=
+cleanup_install() {
+	if [ -d "$stage/previous.app" ] && [ ! -e "$dest" ]; then
+		mv -- "$stage/previous.app" "$dest" || { zd_err "Previous app saved in $stage"; stage=; }
+	fi
+	[ -z "$stage" ] || rm -rf -- "$stage"
+	[ -z "$settings" ] || rm -rf -- "$settings"
+	zd_cleanup
+}
+trap cleanup_install EXIT
+copy=$stage/ZigDock.app
+/usr/bin/ditto "$ZD_BUNDLE" "$copy" && is_dock "$copy" &&
+	[ -x "$copy/Contents/Resources/scripts/use-dock" ] &&
+	/usr/bin/codesign --verify --deep --strict "$copy" ||
+	zd_die 'The app copy failed verification. Download a fresh installer.'
+
+# Only the three supported settings can be imported. Stage on the same
+# volume so link(2) can publish each complete file without replacing a pin
+# list or preference saved since the assistant was opened.
+for file in pins.json position autohide; do
+	[ -f "$imports/$file" ] && [ ! -L "$imports/$file" ] || continue
+	[ ! -e "$store/$file" ] && [ ! -L "$store/$file" ] || continue
+	if [ -z "$settings" ]; then
+		mkdir -p -- "$store" && settings=$(mktemp -d "$store/.import.XXXXXXXX") || zd_die 'Cannot stage settings.'
+	fi
+	cat "$imports/$file" >"$settings/$file" || zd_die "Cannot stage $file."
+done
+
+# Keep a usable launcher throughout an upgrade, including when the user
+# closes the wizard to grant Accessibility before switching. Restoring first
+# also drains the old helper and prevents an in-place update using old PIDs.
+if [ "$owner" = ours ] || zd_loaded "$ZD_FS_LABEL" || zd_hidden_active || ! zd_running "$ZD_APPLE_LABEL"; then
+	zd_restore_apple || zd_die 'Could not prepare the current Dock for an update.'
+	zd_wait_for "$ZD_WAIT" no_launcher || zd_die 'ZigDock is still closing. Try again in a moment.'
+fi
+if [ -n "$settings" ]; then
+	for src in "$settings"/*; do
+		file=${src##*/}
+		[ ! -e "$store/$file" ] && [ ! -L "$store/$file" ] || continue
+		ln "$src" "$store/$file" || zd_die "Cannot import $file."
+	done
+fi
+if [ -e "$dest" ]; then
+	is_dock "$dest" && mv -- "$dest" "$stage/previous.app" || zd_die 'Cannot move the previous app aside.'
+fi
+mv -- "$copy" "$dest" || zd_die 'Cannot install ~/Applications/ZigDock.app.'
+zd_say 'Installed ~/Applications/ZigDock.app. Ready to choose a Dock.'

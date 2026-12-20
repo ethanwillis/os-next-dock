@@ -1,6 +1,25 @@
-# ZigDock
+# OS Next Dock (ZigDock)
 
 A native macOS launcher, Cmd-Tab switcher and optional virtual desktop manager. Zig owns pins, running-app identity, switcher order and window assignments. No web view, process polling or animation loop.
+
+## Install on a Mac
+
+Download the **DMG** and its **.sha256** file from [Releases](https://github.com/ethanwillis/os-next-dock/releases/latest). The installer supports **macOS 14 and later**, on Apple silicon and Intel. No Zig, Xcode or administrator account is needed.
+
+1. In the download folder, verify both files together with `shasum -a 256 -c OS-Next-Dock-1.0.0.dmg.sha256` (substitute the downloaded version). Do not use the image if the check fails. Release builds are ad-hoc signed, not Apple-notarized. If Gatekeeper blocks opening a verified download you trust, use **System Settings → Privacy & Security → Open Anyway** for this app. Don't disable Gatekeeper.
+2. Open the image and double-click **Install OS Next Dock**. Exit fullscreen and quit any foreground ZigDock preview first. Review **Your Dock** and choose **Install**. The assistant copies `ZigDock.app` into `~/Applications` for your account. An update restores Apple’s Dock before stopping the old services, so you can pause after the copy.
+3. **Copy my Apple Dock settings** is on by default. It reads Finder and pinned apps in order, the screen edge and auto-hide. It skips stacks, documents, spacers, recent apps and web links. Existing ZigDock files win individually, even an intentionally empty pin list. No Apple pin is changed. Uncheck the option for a fresh configuration when there are no saved settings.
+4. In **Activation**, open **Accessibility** to allow the selected `~/Applications/ZigDock.app` if you want window fitting, workspaces or a shortcut that is already taken. Remove a stale ZigDock entry with **−** before adding the new copy. Setup cannot grant this permission for you.
+5. **Make Default** runs ZigDock now and at login. It checks Command-Tab before and after stopping Apple’s Dock. This disables Mission Control, Spaces, hot corners and Launchpad. The replacement fullscreen helper supports **macOS 14 only**. To keep Apple’s features, choose **Keep Apple’s Dock hidden** instead. That leaves Apple’s process running. If macOS refuses the switch, review the error, grant access if needed and retry or use hidden mode. Setup never silently switches modes.
+
+After setup you can eject the image. Right-click the menu bar icon for settings. **Not Now** leaves the app installed without switching; reopen the assistant to finish.
+
+**Restore or uninstall:** exit fullscreen, reopen the DMG and choose **Restore Apple’s Dock…** on the welcome screen. This restores Apple’s service and any saved hide preferences, then removes ZigDock’s login items. Only then move `~/Applications/ZigDock.app` to the Trash. Saved pins and settings remain. Without the DMG, run these installed commands in Terminal:
+
+```sh
+~/Applications/ZigDock.app/Contents/Resources/scripts/zig-dock status
+~/Applications/ZigDock.app/Contents/Resources/scripts/use-dock apple
+```
 
 ## Build and try it without switching Docks
 
@@ -16,7 +35,7 @@ If Zig isn’t on PATH, `make` also checks Homebrew’s standard locations. To s
 
 ## Using the bar
 
-- **Click the ZigDock icon in the macOS menu bar to show the Dock.** It starts hidden. There is no edge hotspot: moving to an edge, pausing there, or resizing a window will not open the bar or intercept an app’s clicks. In full screen, reveal the macOS menu bar first.
+- **Click the ZigDock icon in the macOS menu bar to show the Dock.** Without imported or saved settings it starts hidden. There is no edge hotspot: moving to an edge, pausing there, or resizing a window will not open the bar or intercept an app’s clicks. In full screen, reveal the macOS menu bar first.
 - Click the menu bar icon again to dismiss. Selecting an app or clicking back into another window also hides the Dock. You have six seconds to reach the strip after summoning it; once there, it stays open under your pointer, during a drag, or while using an icon’s menu. Moving away hides it after a short grace period.
 - **Right-click or Control-click the ZigDock menu bar icon for settings.** Uncheck **Automatically Hide Dock** to keep the bar visible. Choose **Bottom**, **Top**, **Left**, or **Right** to set its position. Both settings persist across restarts. When auto-hide is off, a normal click opens settings.
 - Drag a local `.app` from Finder onto the strip. The blue marker shows where it will be pinned. Drag along the strip to reorder: sideways on Top/Bottom, up or down on Left/Right.
@@ -29,7 +48,7 @@ If Zig isn’t on PATH, `make` also checks Homebrew’s standard locations. To s
 
 Uncheck **Automatically Hide Dock** and choose **Allow Window Fitting…** in Dock settings. Enable the installed ZigDock in **System Settings → Privacy & Security → Accessibility**. Reopen the Dock menu and look for **Window Fitting: On**, or check `./scripts/zig-dock status`. Cmd-Tab readiness does not imply window access. Run only one ZigDock instance. Workspaces can stay off.
 
-After an ad-hoc rebuild, macOS can show an enabled entry for the old build while denying access to the new one. Remove the outdated ZigDock entry with **−**, then drag this project’s `build/ZigDock.app` from Finder into the list and enable it. If you have a code signing identity, use the same one across builds with `make SIGN_IDENTITY="Apple Development: …"` to keep a stable identity.
+After an ad-hoc update, macOS can show an enabled entry for the old build while denying access to the new one. Remove the outdated ZigDock entry with **−**, then drag `~/Applications/ZigDock.app` (or `build/ZigDock.app` for a source build) from Finder into the list and enable it. If you have a code signing identity, use the same one across builds with `make SIGN_IDENTITY="Apple Development: …"` to keep a stable identity.
 
 ZigDock moves overlapping windows just far enough to clear the bar. If moving isn’t enough, it reduces the height for Top/Bottom or the width for Left/Right. It checks existing windows, new windows and the final frame after moving, resizing or maximizing. Windows beside the strip, windows centered on other displays, dialogs and fullscreen video are left alone. Apps that restrict positioning or enforce minimum sizes may still overlap.
 
@@ -115,7 +134,7 @@ Keep Terminal open for the first switch. If macOS protects `com.apple.Dock.agent
 
 **Recovery:** exit fullscreen and run `./scripts/use-dock apple` from Terminal. If the helper can’t respond, follow the fullscreen recovery steps above. If the scripts are unavailable, move `~/Library/LaunchAgents/local.zigdock.fullscreen.plist` out of `LaunchAgents` if installed, run `launchctl enable "gui/$(id -u)/com.apple.Dock.agent"` as that user and log out and back in. That restores service startup, not preferences left by `zig-hidden`: use the restore script for those.
 
-`~/Library/LaunchAgents/local.zigdock.agent.plist` and the fullscreen companion `local.zigdock.fullscreen.plist` point to the built bundle **in this project**. Keep the folder downloaded and available at login. Disable ZigDock before moving the folder, running `make clean` or upgrading macOS beyond Sonoma. `~/Library/Logs/ZigDock/agent.log` holds startup errors. Hidden mode saves the original `autohide` and `autohide-delay` values (including absent keys) under `~/Library/Application Support/local.zigdock.scripts/` and restarts Apple’s Dock to apply them; leave this directory in place until restored. No Apple Dock pin list is imported or modified.
+`~/Library/LaunchAgents/local.zigdock.agent.plist` and the fullscreen companion `local.zigdock.fullscreen.plist` point to the bundle that enabled them. The installer uses `~/Applications/ZigDock.app`; the source commands use `build/ZigDock.app` **in this project**. Keep the active bundle available at login. Restore Apple’s Dock before moving the bundle, cleaning an active source build or upgrading macOS beyond Sonoma. `~/Library/Logs/ZigDock/agent.log` holds startup errors. Hidden mode saves the original `autohide` and `autohide-delay` values (including absent keys) under `~/Library/Application Support/local.zigdock.scripts/` and restarts Apple’s Dock to apply them; leave this directory in place until restored. The CLI switch commands do not import pins.
 
 ## Saved pins and settings
 
@@ -128,6 +147,12 @@ Keep Terminal open for the first switch. If macOS protects `com.apple.Dock.agent
 The strip draws into one nonactivating panel and rasterizes icons at display size. The switcher creates a second panel only while visible. One release run on Apple Silicon/macOS 14.5 with nine running apps at 2× measured **12.5 MiB physical footprint** with just the bar and **16.0 MiB** with the switcher displayed (30.0 and 34.5 MiB resident respectively). These are samples, not memory ceilings or net system savings.
 
 Native GUI checks exercised all four real menu choices, screen-edge anchoring, upright icon artwork, vertical pin dragging and restoration of the checked edge in a fresh process. Launcher and Cmd-Tab checks exercised file-URL dragging, clicks, hover highlighting without stealing focus, immediate hover-and-release activation, keyboard cycling from the hovered icon, unhide, quick MRU toggle and Escape cancellation. `make test` covers the model, storage, strip layout and switch sessions. `./scripts/test/selftest` exercises cutover, refusal and rollback against isolated service fixtures and a disposable preference domain; it never disables the real Apple Dock.
+
+## Build and publish an installer
+
+On macOS with Zig 0.16.x and the macOS 14+ SDK, run `make test-installer` for migration and isolated install, upgrade and recovery checks. `make release VERSION=1.0.0` builds a universal, compressed disk image and matching SHA-256 file under `dist/`. It builds in temporary directories without touching the active source bundle. To sign and notarize locally, set `SIGN_IDENTITY` to a Developer ID Application identity and `NOTARY_PROFILE` to an existing `notarytool` keychain profile. Keep certificates and credentials outside this repository.
+
+The [Release workflow](https://github.com/ethanwillis/os-next-dock/actions/workflows/release.yml) tests and packages a `vX.Y.Z` tag on the default branch. Push the tag to create a release with both assets, or publish a GitHub release against an existing tag. A manual run for an existing tag can regenerate the assets. A manual run on a branch with no tag only produces an Actions artifact. GitHub builds use ad-hoc signing.
 
 ## License
 

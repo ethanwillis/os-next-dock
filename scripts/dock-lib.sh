@@ -29,12 +29,15 @@ zd_err() { printf '%s: %s\n' "$ZD_PROG" "$*" >&2; }
 zd_die() { zd_err "$*"; exit 1; }
 
 # zd_init PROG SCRIPT_DIR: SCRIPT_DIR is the physical directory holding the
-# invoked script (symlinks resolved), so the bundle is always ../build/ZigDock.app.
+# invoked script. Release builds carry the same scripts inside the app, so
+# agents can keep working after the disk image is ejected.
 zd_init() {
 	ZD_PROG=$1
 	ZD_SCRIPT_DIR=$2
-	ZD_PROJECT_DIR=$(cd -P -- "$ZD_SCRIPT_DIR/.." && pwd -P) || exit 1
-	ZD_BUNDLE=$ZD_PROJECT_DIR/build/ZigDock.app
+	case $ZD_SCRIPT_DIR in
+	*/ZigDock.app/Contents/Resources/scripts) ZD_BUNDLE=${ZD_SCRIPT_DIR%/Contents/Resources/scripts} ;;
+	*) ZD_BUNDLE=$(cd -P -- "$ZD_SCRIPT_DIR/.." && pwd -P)/build/ZigDock.app || exit 1 ;;
+	esac
 	ZD_EXE=$ZD_BUNDLE/Contents/MacOS/zig-dock
 
 	PATH=${ZIGDOCK_TOOL_PATH:+$ZIGDOCK_TOOL_PATH:}/usr/bin:/bin:/usr/sbin:/sbin
@@ -789,6 +792,17 @@ zd_apple_enable() {
 	fi
 	zd_say "Apple Dock enabled: running pid $(zd_svc_pid "$ZD_APPLE_LABEL")"
 	return 0
+}
+
+# Also used during an installer upgrade: never take away the current
+# launcher before Apple has reclaimed its job and the fullscreen endpoint.
+zd_restore_apple() {
+	zd_apple_enable || { zd_err "the Apple Dock is not usable yet; leaving Zig Dock in place"; return 1; }
+	if zd_hidden_active; then
+		zd_snapshot_restore reload || { zd_err "could not restore the saved Apple Dock preferences"; return 1; }
+	fi
+	zd_zig_disable || { zd_err "the Apple Dock is back, but Zig Dock could not be fully disabled"; return 1; }
+	zd_say "the Apple Dock is the dock; Zig Dock is disabled"
 }
 
 # Restarts a running Apple Dock once so it rereads its preferences.

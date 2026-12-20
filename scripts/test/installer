@@ -1,0 +1,95 @@
+# Sourced by selftest --installer, using the same isolated launchd session,
+# preference domain, HOME and service failure injection as the CLI suite.
+image="$T/Install OS Next Dock.app"
+payload="$image/Contents/Helpers/ZigDock.app"
+pkg="$payload/Contents/Resources/scripts"
+dest="$HOME/Applications/ZigDock.app"
+installed="$dest/Contents/Resources/scripts"
+data="$HOME/Library/Application Support/ZigDock"
+plan=$T/migrate
+mkdir -p "$pkg" "$payload/Contents/MacOS" "$payload/Contents/Helpers" "$plan" || exit 1
+cp "$scripts/../Info.plist" "$payload/Contents/Info.plist" || exit 1
+cp "$scripts"/{apple-dock,zig-dock,use-dock,fullscreen,dock-lib.sh,install-dock} "$pkg/" || exit 1
+cp /usr/bin/true "$payload/Contents/MacOS/zig-dock" || exit 1
+# A signed fixture allows exercising the real copy + verification without
+# launching the real switcher, fullscreen endpoint, or Apple Dock.
+xcrun clang -x c - -o "$payload/Contents/Helpers/zig-dock-fullscreen" <<'EOF' || exit 1
+#include <stdlib.h>
+#include <string.h>
+int main(int argc, char **argv) {
+    return argc > 1 && !strcmp(argv[1], "drain") && getenv("FAKE_FS_DRAIN") ? 75 : 0;
+}
+EOF
+codesign -fs - --timestamp=none "$payload/Contents/Helpers/zig-dock-fullscreen" || exit 1
+codesign -fs - --timestamp=none "$payload" || exit 1
+printf '["/Applications/A & B.app"]\n' >"$plan/pins.json"
+printf 'right\n' >"$plan/position"
+printf 'off\n' >"$plan/autohide"
+printf 'on\n' >"$plan/workspaces"
+
+run_setup() {
+	local desc=$1 want=$2 got
+	shift 2
+	"$@" >"$T/out" 2>&1
+	got=$?
+	check "$desc" [ "$got" -eq "$want" ]
+}
+echo '== installer: refuse unrelated destinations and corrupted media'
+mkdir -p "$dest" && touch "$dest/other" || exit 1
+run_setup 'occupied destination refused' 1 "$pkg/install-dock" "$plan"
+check 'unrelated files retained' test -f "$dest/other"
+mv "$dest" "$T/other" && ln -s "$T/other" "$dest" || exit 1
+run_setup 'symbolic link refused' 1 "$pkg/install-dock" "$plan"
+rm "$dest" || exit 1
+cp "$pkg/zig-dock" "$T/good" && echo '# altered' >>"$pkg/zig-dock" || exit 1
+run_setup 'altered resources refused' 1 "$pkg/install-dock" "$plan"
+check 'no partial app' test ! -e "$dest"
+check 'no partial import' test ! -e "$data/pins.json"
+cp "$T/good" "$pkg/zig-dock" || exit 1
+
+echo '== install and eject'
+run_setup 'install from nested payload' 0 "$pkg/install-dock" "$plan"
+check 'Apple stays active until consent to switch' apple_on
+for file in pins.json position autohide; do check "import $file" cmp -s "$plan/$file" "$data/$file"; done
+check 'workspaces not silently enabled' test ! -e "$data/workspaces"
+check 'personal pins are owner only' test "$(stat -f %Lp "$data/pins.json")" = 600
+mv "$image" "$T/ejected" || exit 1
+export FAKE_SWITCHER=unavailable
+run_setup 'cutover blocked without a switcher' 1 "$installed/use-dock" zig
+unset FAKE_SWITCHER
+check 'native service remains usable' apple_on
+check 'unready replacement unloaded' unloaded "$ZIG"
+check 'failed first activation leaves no login item' test ! -e "$AGENT"
+check 'no launchd override added on rollback' override "$ZIG" absent
+run_setup 'retry after permission grant' 0 "$installed/use-dock" zig
+exe="$dest/Contents/MacOS/zig-dock"
+fs_exe="$dest/Contents/Helpers/zig-dock-fullscreen"
+check 'launcher installed in user Applications' agent_program_is_exe
+check 'helper also independent of installer' fs_on
+check 'default switched' apple_off
+mv "$T/ejected" "$image" || exit 1
+
+echo '== upgrade and restore'
+printf '[]\n' >"$data/pins.json"
+printf 'top\n' >"$data/position"
+export FAKE_FS_DRAIN=75
+run_setup 'do not replace a live fullscreen session' 1 "$pkg/install-dock" "$plan"
+unset FAKE_FS_DRAIN
+check 'busy upgrade keeps existing launcher' zig_on
+check 'busy upgrade keeps helper' fs_on
+run_setup 'upgrade after fullscreen exits' 0 "$pkg/install-dock" "$plan"
+check 'Apple available during upgrade' apple_on
+check 'old service fully stopped' zig_off
+check 'user-cleared pins stay empty' test "$(cat "$data/pins.json")" = '[]'
+check 'changed edge preserved' test "$(cat "$data/position")" = top
+run_setup 'compatibility mode from installed app' 0 "$installed/use-dock" zig-hidden
+check 'Apple still running' apple_on
+check 'Apple hidden' pref autohide boolean 1
+run_setup 'recover from disk image' 0 "$pkg/use-dock" apple
+check 'Apple preferences restored' pref autohide boolean 0
+check 'recovery removed login agent' zig_off
+mv "$data" "$T/old-data" && mkdir "$T/skip" || exit 1
+run_setup 'opt out of migration' 0 "$pkg/install-dock" "$T/skip"
+check 'no new pins' test ! -e "$data/pins.json"
+check 'no new settings' test ! -e "$data/autohide"
+return 0

@@ -126,6 +126,13 @@ in_order() {
 		END { exit !(ia && ib && ia < ib) }' "$L/calls.log"
 }
 
+if [ "${1:-}" = --installer ]; then
+	. "$here/installer" || exit 1
+	echo "$((total - fails))/$total installer checks passed"
+	[ "$fails" -eq 0 ]
+	exit $?
+fi
+
 echo "== zig-dock"
 step "fresh status" 0 zig-dock status
 step "enable" 0 zig-dock enable

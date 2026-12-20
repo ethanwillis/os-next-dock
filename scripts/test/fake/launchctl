@@ -80,16 +80,21 @@ enable | disable)
 	;;
 bootstrap)
 	p=$2
-	l=$(plutil -extract Label raw -o - "$p" 2>/dev/null) || {
-		echo "Bootstrap failed: 5: Input/output error" >&2
-		exit 5
-	}
+	# Model the standard Apple job even on CI hosts with a different system plist.
+	if [ "$p" = /System/Library/LaunchAgents/com.apple.Dock.plist ]; then
+		l=com.apple.Dock.agent
+	else
+		l=$(plutil -extract Label raw -o - "$p" 2>/dev/null) || {
+			echo "Bootstrap failed: 5: Input/output error" >&2
+			exit 5
+		}
+	fi
 	if [ -f "$S/loaded/$l" ] || [ "$(cat "$S/override/$l" 2>/dev/null)" = disabled ]; then
 		echo "Bootstrap failed: 5: Input/output error" >&2
 		exit 5
 	fi
 	printf '%s' "$p" >"$S/loaded/$l"
-	[ "$(plutil -extract RunAtLoad raw -o - "$p" 2>/dev/null)" != true ] || start "$l"
+	if [ "$l" = com.apple.Dock.agent ] || [ "$(plutil -extract RunAtLoad raw -o - "$p" 2>/dev/null)" = true ]; then start "$l"; fi
 	;;
 bootout)
 	l=$(label_of "$1")

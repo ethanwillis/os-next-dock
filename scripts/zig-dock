@@ -1,7 +1,7 @@
 #!/bin/bash
 # zig-dock enable|disable|status
 #   enable   installs ~/Library/LaunchAgents/local.zigdock.agent.plist for
-#            ../build/ZigDock.app (relative to this script), clears a disabled
+#            this bundle (../build/ZigDock.app in a checkout), clears a disabled
 #            override, starts the agent and verifies it keeps running. It then
 #            starts at every login. A failed start restores the previous agent state.
 #   disable  records a persistent disabled override, stops the agent and removes
